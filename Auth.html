@@ -39,7 +39,10 @@
       GoogleAuthProvider,
       signInWithPopup
     } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
-    import { getDatabase, ref as rtdbRef, get as rtdbGet } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-database.js";
+    import {
+      getDatabase, ref as rtdbRef, get as rtdbGet, query as rtdbQuery,
+      orderByChild as rtdbOrderByChild, equalTo as rtdbEqualTo
+    } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-database.js";
 
     // Your web app's Firebase configuration
     const firebaseConfig = (typeof window !== 'undefined' && window.FIREBASE_CONFIG)
@@ -73,6 +76,9 @@
     window.signOut = () => signOut(window.auth);
     window.rtdbRef = rtdbRef;
     window.rtdbGet = rtdbGet;
+    window.rtdbQuery = rtdbQuery;
+    window.rtdbOrderByChild = rtdbOrderByChild;
+    window.rtdbEqualTo = rtdbEqualTo;
   </script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -1141,39 +1147,26 @@
       }
     }
 
-    // Fonction pour rechercher un utilisateur par email dans Realtime Database (corrigée)
+    // Recherche ciblée par email : ne jamais télécharger toute la liste des comptes.
     async function findUserByEmail(email) {
       try {
-        console.log('🔍 Recherche utilisateur par email:', email);
-        
-        // Chercher dans tous les utilisateurs
+        const emailLower = String(email || '').trim().toLowerCase();
+        if (!emailLower) return null;
+        console.log('🔍 Recherche ciblée du compte par email.');
         const usersRef = window.rtdbRef(window.realtimeDB, 'users');
-        const usersSnapshot = await window.rtdbGet(usersRef);
-        
-        if (!usersSnapshot.exists()) {
-          console.log('❌ Aucun utilisateur trouvé dans la base de données');
-          return null;
-        }
-        
-        const users = usersSnapshot.val();
-        let foundUser = null;
-        
-        // Parcourir tous les utilisateurs pour trouver celui avec l'email correspondant
-        for (const userId in users) {
-          const userData = users[userId];
-          if (userData.email && userData.email.toLowerCase() === email.toLowerCase()) {
-            foundUser = {
-              id: userId,
-              ...userData
-            };
-            console.log('✅ Utilisateur trouvé:', foundUser);
-            break;
-          }
-        }
-        
-        return foundUser;
+        const usersQuery = window.rtdbQuery(
+          usersRef,
+          window.rtdbOrderByChild('email'),
+          window.rtdbEqualTo(emailLower)
+        );
+        const usersSnapshot = await window.rtdbGet(usersQuery);
+        if (!usersSnapshot.exists()) return null;
+        const users = usersSnapshot.val() || {};
+        const [userId, userData] = Object.entries(users)[0] || [];
+        if (!userId || !userData) return null;
+        return { id: userId, ...userData };
       } catch (error) {
-        console.error('❌ Erreur lors de la recherche par email:', error);
+        console.error('❌ Erreur lors de la recherche ciblée par email:', error);
         return null;
       }
     }

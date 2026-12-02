@@ -3090,6 +3090,12 @@ async function viewBulletin(studentId){
     }
 
     const b = snap.val();
+    if (selectedTrim === 'annuel') {
+      try {
+        const annualSnap = await db.ref(`bulletins_annuel_${className}/${studentId}`).once('value');
+        if (annualSnap.exists()) b.remarqueDelib = (annualSnap.val() || {}).remarqueDelib || b.remarqueDelib || 'DÉLIBÉRÉ(E) ENCORE';
+      } catch (annualRemarkError) { console.warn('Remarque de délibération annuelle non chargée', annualRemarkError); }
+    }
     const trim1Total = Number(b.trim1Total || 0);
     const trim2Total = Number(b.trim2Total || 0);
     const trim3Total = Number(b.trim3Total || 0);
@@ -3534,3 +3540,46 @@ boot();
 </script>
 </body>
 </html>
+<script>
+/* Bulletin annuel primaire : remarque synchronisée depuis la délibération officielle */
+(function(){
+ const key=v=>String(v||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'');
+ async function getPrimaryDeliberationRemark(studentId,className,branch,year){
+   if(!studentId||!className||!branch||!year)return 'DÉLIBÉRÉ(E) ENCORE';
+   try{
+     const path='deliberations/'+year+'/'+key(branch)+'/'+className+'/'+studentId;
+     const snap=await db.ref(path).once('value');
+     if(!snap.exists())return 'DÉLIBÉRÉ(E) ENCORE';
+     const d=snap.val()||{};
+     if(d.decision==='ADMIS'||(d.decision==='REPECHAGE'&&d.repechageResult==='REUSSI'))return 'PROMU(E)';
+     if(d.decision==='REDOUBLE'||(d.decision==='REPECHAGE'&&d.repechageResult==='ECHEC'))return 'REDOUBLÉ(E)';
+     return 'DÉLIBÉRÉ(E) ENCORE';
+   }catch(e){console.warn('Lecture de la délibération annuelle impossible',e);return 'DÉLIBÉRÉ(E) ENCORE'}
+ }
+ const originalGenerateAnnual=window.generateAnnual;
+ window.generateAnnual=async function(studentId,className){
+   const annual=await originalGenerateAnnual(studentId,className);
+   if(!annual)return annual;
+   const source=(await db.ref('bulletins_primaire_'+className+'/'+studentId).once('value')).val()||{};
+   const year=String(source.schoolYear||source.academicYear||source.anneeAcademique||document.getElementById('school-year')?.value||getSchoolYear()||'');
+   const remark=await getPrimaryDeliberationRemark(studentId,className,source.branch||source.branche,year);
+   annual.remarqueDelib=remark;annual.deliberationYear=year;
+   await db.ref('bulletins_annuel_'+className+'/'+studentId).update({remarqueDelib:remark,deliberationYear:year});
+   return annual;
+ };
+ const originalSaveAnnual=window.saveAnnualBulletins;
+ window.saveAnnualBulletins=async function(studentId){
+   await originalSaveAnnual(studentId);
+   try{
+     const student=allStudents.find(s=>String(s._id||s.id)===String(studentId));
+     const cls=normalizeClass(student?.classes||student?.classe||student?.class||'');
+     if(!cls)return;
+     const year=String(document.getElementById('school-year')?.value||getSchoolYear()||'');
+     const source=(await db.ref('bulletins_primaire_'+cls+'/'+studentId).once('value')).val()||{};
+     const remark=await getPrimaryDeliberationRemark(studentId,cls,source.branch||source.branche,year);
+     await db.ref('bulletins_annuel_'+cls+'/'+studentId).update({remarqueDelib:remark,deliberationYear:year});
+     if(typeof showAnnualBulletin==='function')await showAnnualBulletin();
+   }catch(e){console.error('Synchronisation remarque bulletin annuel',e)}
+ };
+})();
+</script>

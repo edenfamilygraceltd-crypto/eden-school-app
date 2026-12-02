@@ -2146,6 +2146,27 @@ a:hover{color:#1d4ed8}
                     })
                 });
 
+                // Le portail Directeur historique lit aussi directors/{uid}.
+                // Créer ce profil en plus de users/{uid} pour éviter une
+                // déconnexion immédiate après une création depuis IT.html.
+                if (role === 'Directeur') {
+                    await window.rtdbSet(window.rtdbRef(window.rtdb, `directors/${userId}`), {
+                        uid: userId,
+                        name: name,
+                        nom: name,
+                        email: email,
+                        role: 'Directeur',
+                        niveau: directorLevel,
+                        educationLevel: directorLevel,
+                        branch: directorBranch,
+                        branche: directorBranch,
+                        telephone: phone || '',
+                        status: 'active',
+                        createdAt: new Date().toISOString(),
+                        createdBy: state.currentUser?.nom || 'System'
+                    });
+                }
+
                 // Enregistrer l'activité
                 await logActivity('Création de compte', `Création du compte ${role}: ${name} (${email})`);
                 const alertResult = await sendAccountCreationAlert({
@@ -2625,6 +2646,11 @@ a:hover{color:#1d4ed8}
                             email: d.email || 'N/A',
                             telephone: d.telephone || '',
                             role: d.role || 'Utilisateur',
+                            branch: d.branch || d.branche || d.branchId || '',
+                            branche: d.branche || d.branch || d.branchId || '',
+                            niveau: d.niveau || d.educationLevel || '',
+                            classe: d.classe || '',
+                            classeId: d.classeId || '',
                             status: d.status === 'active' ? 'Actif' : 
                                    d.status === 'inactive' ? 'Inactif' : 'Inconnu',
                             createdAt: d.createdAt || new Date().toISOString()
@@ -3530,14 +3556,13 @@ a:hover{color:#1d4ed8}
                             <label class="block text-sm font-medium text-secondary-700 mb-1">Téléphone</label>
                             <input type="tel" id="editPhone" value="${user.telephone || ''}" class="w-full px-4 py-2 border border-secondary-300 rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent" placeholder="+250 78 123 4567">
                         </div>
-                        <div id="editBranchGroup" class="${user.role === 'accountant' || user.role === 'Comptable' ? '' : 'hidden'}">
+                        <div id="editBranchGroup" class="">
                             <label class="block text-sm font-medium text-secondary-700 mb-1">Branche *</label>
                             <select id="editBranch" class="w-full px-4 py-2 border border-secondary-300 rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent bg-white">
                                 <option value="">Sélectionner une branche</option>
-                                <option value="kacyiru" ${(user.branch || user.branche || '') === 'kacyiru' ? 'selected' : ''}>EDEN FAMILY SCHOOL KACYIRU</option>
-                                <option value="kimisagara" ${(user.branch || user.branche || '') === 'kimisagara' ? 'selected' : ''}>EDEN FAMILY SCHOOL KIMISAGARA</option>
-                                <option value="gisozi_maternelle" ${(user.branch || user.branche || '') === 'gisozi_maternelle' ? 'selected' : ''}>EDEN FAMILY SCHOOL GISOZI NURSERY</option>
-                                <option value="gisozi_primaire" ${(user.branch || user.branche || '') === 'gisozi_primaire' ? 'selected' : ''}>EDEN FAMILY SCHOOL GISOZI PRIMARY</option>
+                                <option value="kacyiru" ${['kacyiru'].includes(String(user.branch || user.branche || '').toLowerCase()) ? 'selected' : ''}>EDEN FAMILY SCHOOL KACYIRU</option>
+                                <option value="gisozi" ${String(user.branch || user.branche || '').toLowerCase().startsWith('gisozi') ? 'selected' : ''}>EDEN FAMILY SCHOOL GISOZI</option>
+                                <option value="kimisagara" ${['kimisagara'].includes(String(user.branch || user.branche || '').toLowerCase()) ? 'selected' : ''}>EDEN FAMILY SCHOOL KIMISAGARA</option>
                             </select>
                         </div>
                         <div>
@@ -3563,12 +3588,10 @@ a:hover{color:#1d4ed8}
                 const editBranchElement = document.getElementById('editBranch');
 
                 const syncEditBranchVisibility = () => {
-                    const isAccountant = editRoleElement.value === 'accountant';
-                    editBranchGroup.classList.toggle('hidden', !isAccountant);
-                    editBranchElement.required = isAccountant;
-                    if (!isAccountant) {
-                        editBranchElement.value = '';
-                    }
+                    const selectedRole = String(editRoleElement.value || '').toLowerCase();
+                    const needsBranch = !['it admin', 'admin'].includes(selectedRole);
+                    editBranchGroup.classList.remove('hidden');
+                    editBranchElement.required = needsBranch;
                 };
 
                 editRoleElement.addEventListener('change', syncEditBranchVisibility);
@@ -3611,8 +3634,8 @@ a:hover{color:#1d4ed8}
                     return;
                 }
 
-                if (role === 'accountant' && !branch) {
-                    showToast('Veuillez sélectionner une branche pour ce comptable', 'error');
+                if (!['IT Admin','admin'].includes(role) && !branch) {
+                    showToast('Veuillez sélectionner une branche pour cet utilisateur', 'error');
                     return;
                 }
 
@@ -3622,11 +3645,22 @@ a:hover{color:#1d4ed8}
                     email: email,
                     role: role,
                     telephone: phone || '',
-                    branch: role === 'accountant' ? branch : '',
+                    branch: branch || '',
+                    branche: branch || '',
+                    branchId: branch || '',
                     status: status,
                     updatedAt: new Date().toISOString(),
                     updatedBy: state.currentUser?.nom || 'System'
                 });
+
+                // Synchroniser également le profil directeur utilisé par le portail Directeur.
+                if (['Directeur','director'].includes(role)) {
+                    await window.rtdbUpdate(window.rtdbRef(window.rtdb, `directors/${userId}`), {
+                        uid: userId, name, nom: name, email, role,
+                        branch: branch || '', branche: branch || '', branchId: branch || '',
+                        updatedAt: new Date().toISOString(), updatedBy: state.currentUser?.nom || 'System'
+                    });
+                }
 
                 // Enregistrer l'activité
                 await logActivity('Modification', `Modification du compte ${role}: ${name}`);

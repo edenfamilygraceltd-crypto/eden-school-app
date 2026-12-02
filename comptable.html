@@ -7538,6 +7538,7 @@
                         notes,
                         receivedBy: currentUserName,
                         branch: firebaseBranch,
+                        directorBranch: selectedBranch,
                         type: 'transport',
                         trimester: currentTermConfig?.trimestre,
                         academicYear: currentTermConfig?.academicYear,
@@ -8399,6 +8400,7 @@
                         transactionRef: transactionRef,
                         receivedBy: currentUserName,
                         branch: studentData.branch,
+                        directorBranch: selectedBranch,
                         academicYear: academicYear,
                         timestamp: Date.now(),
                         type: 'registration'
@@ -13731,6 +13733,7 @@
                     receivedBy: currentUserName,
                     timestamp: Date.now(),
                     branch: student.branch,
+                    directorBranch: selectedBranch,
                     trimester: currentTermConfig?.trimester || currentTermConfig?.trimestre || '',
                     academicYear: currentTermConfig?.academicYear || ''
                 };
@@ -14217,6 +14220,7 @@
                         studentName: student.name || student.fullName || '',
                         studentClass: student.class || '',
                         branch: selectedBranch,
+                        directorBranch: selectedBranch,
                         amount,
                         paymentMode,
                         paymentDate,
@@ -15506,6 +15510,7 @@ function toggleRegistrationDuplicateDelete(groupIndex, studentId, checked) {
                         date: date,
                         addedBy: currentUserName,
                         branch: firebaseBranch,
+                        directorBranch: selectedBranch,
                         timestamp: Date.now()
                     };
                     
@@ -18999,6 +19004,7 @@ function toggleRegistrationDuplicateDelete(groupIndex, studentId, checked) {
                         notes: notes,
                         receivedBy: currentUserName,
                         branch: firebaseBranch,
+                        directorBranch: selectedBranch,
                         type: 'coaching',
                         trimester: currentTermConfig?.trimestre,
                         academicYear: currentTermConfig?.academicYear,

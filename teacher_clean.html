@@ -1948,6 +1948,23 @@
     z-index:299;
   }
 
+  .mobile-school-menu {
+    display:none;
+    align-items:center;
+    justify-content:center;
+    width:44px;
+    height:44px;
+    flex:0 0 44px;
+    padding:4px;
+    border:1px solid rgba(20,70,120,.16);
+    border-radius:12px;
+    background:#fff;
+    box-shadow:0 3px 12px rgba(15,45,80,.12);
+    cursor:pointer;
+  }
+  .mobile-school-menu img { width:34px; height:34px; object-fit:contain; }
+  .mobile-school-menu:focus-visible { outline:3px solid rgba(45,125,210,.45); outline-offset:2px; }
+
   /* ═══════════════════════════════════════════
     PRINT
   ═══════════════════════════════════════════ */
@@ -2083,13 +2100,30 @@
 
   @media (max-width:768px) {
     .sidebar {
-      transform:translateX(-100%);
-      width:260px;
+      left:auto;
+      right:0;
+      top:0;
+      bottom:0;
+      width:min(300px, 88vw);
+      height:100vh;
+      height:100dvh;
+      min-height:100dvh;
+      transform:translateX(105%);
       z-index:400;
-      transition:transform .25s ease;
+      transition:transform .28s ease;
+      box-shadow:-12px 0 34px rgba(0,0,0,.20);
+      overflow:hidden;
     }
     .sidebar.open { transform:translateX(0); }
+    .sidebar .sb-nav {
+      min-height:0;
+      overflow-y:auto;
+      overscroll-behavior:contain;
+      -webkit-overflow-scrolling:touch;
+      padding-bottom:18px;
+    }
     .sb-overlay.open { display:block; }
+    .mobile-school-menu { display:inline-flex; }
 
     .main-wrap { margin-left:0; }
 
@@ -2507,6 +2541,9 @@
       </div>
 
       <div class="topbar-right">
+        <button class="mobile-school-menu" type="button" onclick="toggleSidebar()" aria-label="Ouvrir le menu des fonctionnalités" aria-controls="sidebar" aria-expanded="false" title="Menu Eden Family School">
+          <img src="asset/img/logo_eden.png" alt="Menu Eden Family School">
+        </button>
         <div class="search-bar">
           <i class="fas fa-search"></i>
           <input type="text" id="globalSearch" placeholder="Rechercher un élève, une classe…" oninput="doGlobalSearch()">
@@ -5117,6 +5154,8 @@
     const overlay = document.getElementById('sbOverlay');
     if (!sidebar) return;
     sidebar.classList.toggle('open');
+    const menuButton = document.querySelector('.mobile-school-menu');
+    if (menuButton) menuButton.setAttribute('aria-expanded', sidebar.classList.contains('open') ? 'true' : 'false');
     if (overlay) overlay.classList.toggle('open');
   }
 
@@ -5124,6 +5163,8 @@
     const sidebar = document.getElementById('sidebar');
     const overlay = document.getElementById('sbOverlay');
     if (sidebar) sidebar.classList.remove('open');
+    const menuButton = document.querySelector('.mobile-school-menu');
+    if (menuButton) menuButton.setAttribute('aria-expanded', 'false');
     if (overlay) overlay.classList.remove('open');
   }
 
@@ -5144,11 +5185,13 @@
 
     const sidebar = document.getElementById('sidebar');
     const hamburger = document.querySelector('.hamburger');
+    const mobileMenuButton = document.querySelector('.mobile-school-menu');
     if (
       sidebar &&
       sidebar.classList.contains('open') &&
       !sidebar.contains(e.target) &&
-      !hamburger?.contains(e.target)
+      !hamburger?.contains(e.target) &&
+      !mobileMenuButton?.contains(e.target)
     ) {
       closeSidebar();
     }
