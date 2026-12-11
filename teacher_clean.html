@@ -8688,6 +8688,16 @@
     BULLETIN.annee = selectedAnnee;
     BULLETIN.enseignant = enseignantName;
 
+    // Vider immédiatement les formulaires visibles : ne pas laisser les notes
+    // ou la conduite du précédent élève à l'écran pendant le prochain cycle.
+    renderNotesForm();
+    renderConduiteForm();
+    document.querySelectorAll('#notesContainer input, #conduiteContainer input, #conduiteContainer textarea, #conduiteContainer select')
+      .forEach(input => {
+        if (input.type === 'checkbox' || input.type === 'radio') input.checked = false;
+        else input.value = '';
+      });
+
     if (commentaireEl) commentaireEl.value = '';
     if (enseignantEl) enseignantEl.value = enseignantName;
     if (triEl) triEl.value = selectedTri;
