@@ -3165,8 +3165,7 @@
           <!-- Actions -->
           <div class="no-print" style="display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;">
             <button class="btn btn-blue" style="flex:1;" onclick="printBulletin()"><i class="fas fa-print"></i> Imprimer</button>
-            <button class="btn btn-gold" style="flex:1;" onclick="saveBulletin()"><i class="fas fa-save"></i> Sauvegarder</button>
-            <button class="btn btn-green" id="publishBtn" style="flex:1;" onclick="publishBulletin()"><i class="fas fa-paper-plane"></i> Publier</button>
+            <button class="btn btn-green" id="publishBtn" style="flex:1;" onclick="publishBulletin()"><i class="fas fa-save"></i> <i class="fas fa-paper-plane"></i> Sauvegarder et publier</button>
             <button class="btn btn-purple" style="flex:1;" onclick="goToNextBulletinCycle()"><i class="fas fa-forward"></i> Next élève</button>
           </div>
           <label class="no-print" style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:.78rem;color:var(--txt-md);cursor:pointer;user-select:none;">
@@ -8535,7 +8534,7 @@
     const publishBtn = document.getElementById('publishBtn');
     if (publishBtn) {
       publishBtn.disabled = true;
-      publishBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Publication...';
+      publishBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Sauvegarde et publication...';
     }
 
     // Use selected student data with safe fallbacks
@@ -8638,7 +8637,7 @@
       isPublishingBulletin = false;
       if (publishBtn) {
         publishBtn.disabled = false;
-        publishBtn.innerHTML = '<i class="fas fa-paper-plane"></i> Publier';
+        publishBtn.innerHTML = '<i class="fas fa-save"></i> <i class="fas fa-paper-plane"></i> Sauvegarder et publier';
       }
     }
   }
