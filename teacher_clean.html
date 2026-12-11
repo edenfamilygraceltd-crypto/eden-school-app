@@ -2475,7 +2475,8 @@
     .modal-overlay > .modal { max-height: calc(100dvh - 24px); overflow-y: auto; }
   }
 </style>
-  </head>
+<link rel="stylesheet" href="maternelle-bulletin-redesign.css">
+</head>
   <body>
 
   <!-- ═══ SIDEBAR ═══ -->
@@ -14291,7 +14292,7 @@
           <div class="f-group" style="min-width:220px;flex:2">
             <label class="f-label">Sélectionner l'élève</label>
             <select class="f-input" id="cotQuickStudent" onchange="onCotQuickStudentChange()">
-              <option value="">— Choisir un élève —</option>
+              <option value="all">— Tous les élèves —</option>
             </select>
           </div>
           <div class="f-group" style="min-width:120px;">
@@ -14475,8 +14476,8 @@
     const scoreVal = document.getElementById('cotQuickScore')?.value;
     const fb = document.getElementById('cotQuickFeedback');
 
-    if (!sid || !subKey || scoreVal === '') {
-      if (fb) { fb.textContent = '⚠️ Veuillez sélectionner un élève, une sous-branche et saisir un point.'; fb.style.color = '#b45309'; fb.style.display = 'block'; }
+    if (!sid || sid === 'all' || !subKey || scoreVal === '') {
+      if (fb) { fb.textContent = '⚠️ Pour appliquer un point, sélectionnez un élève précis, une sous-branche et saisissez le point.'; fb.style.color = '#b45309'; fb.style.display = 'block'; }
       return;
     }
 
@@ -14597,44 +14598,40 @@
     table.innerHTML = thead + tbody;
   }
 
-  function renderAllSubjectsTable(students, existingData) {
+  function renderAllSubjectsTable(students, subjectData) {
     const table = document.getElementById('cotationTable');
     if (!table) return;
-    const typeMax = getCotationTypeMax();
     const subjects = Object.keys(COTATION_SUBJECTS);
     const allSubCols = subjects.flatMap(sk => COTATION_SUBJECTS[sk].subBranches.map(sb => ({ sk, sb })));
-    let r1 = `<tr><th rowspan="2">N°</th><th rowspan="2" style="text-align:left;min-width:130px;">NOM COMPLET</th><th rowspan="2">CLASSE</th>`;
-    subjects.forEach(sk => {
-      r1 += `<th colspan="${COTATION_SUBJECTS[sk].subBranches.length}" style="background:#0f3d72;font-size:.72rem;">${COTATION_SUBJECTS[sk].label}</th>`;
-    });
+    const totalMax = allSubCols.reduce((sum, col) => sum + getCotationSubBranchMax(col.sk, col.sb), 0);
+    let r1 = `<tr><th rowspan="2">N°</th><th rowspan="2" style="text-align:left;">NOM COMPLET</th><th rowspan="2">CLASSE</th>`;
+    subjects.forEach(sk => { r1 += `<th colspan="${COTATION_SUBJECTS[sk].subBranches.length}" style="background:#0f3d72;font-size:.72rem;">${COTATION_SUBJECTS[sk].label}</th>`; });
     r1 += `<th rowspan="2">TOTAL</th><th rowspan="2">MENTION</th></tr>`;
     let r2 = '<tr>';
-    subjects.forEach(sk => {
-      COTATION_SUBJECTS[sk].subBranches.forEach(sb => {
-        const mx = getCotationSubBranchMax(sk, sb);
-        r2 += `<th style="font-size:.64rem;background:#1a5ca8;">${sb}<br><span style="font-weight:400;">/${formatCotationMaxValue(mx)}</span></th>`;
-      });
-    });
+    subjects.forEach(sk => COTATION_SUBJECTS[sk].subBranches.forEach(sb => {
+      const mx = getCotationSubBranchMax(sk, sb);
+      r2 += `<th style="font-size:.64rem;background:#1a5ca8;">${sb}<br><span style="font-weight:400;">/${formatCotationMaxValue(mx)}</span></th>`;
+    }));
     r2 += '</tr>';
     const colAvgs = allSubCols.map(() => ({ sum: 0, count: 0 }));
-    let classTotal = 0, classCount = 0;
-    let tbody = '<tbody>';
-    students.forEach((s, idx) => {
-      const sid = s._id || s.id;
-      const name = buildStudentDisplayName(s);
-      const cls = s.classes || s.classe || '—';
+    let classTotal = 0, classCount = 0, tbody = '<tbody>';
+    students.forEach((student, idx) => {
+      const sid = String(student._id || student.id);
+      const name = buildStudentDisplayName(student);
+      const cls = student.classes || student.classe || student.class || '—';
       let rowTotal = 0, rowCount = 0;
       tbody += `<tr><td>${idx + 1}</td><td style="text-align:left;font-weight:700;">${name}</td><td><span class="bdg bdg-inf">${cls}</span></td>`;
       allSubCols.forEach(({ sk, sb }, ci) => {
         const mx = getCotationSubBranchMax(sk, sb);
-        const entry = existingData?.entries?.[sid]?.[normalizeSubjectKey(sb)];
-        const val = entry !== undefined ? Number(entry?.score ?? entry) : '';
+        const entry = subjectData?.bySubject?.[sk]?.[sid]?.[normalizeSubjectKey(sb)];
+        const raw = entry !== undefined ? Number(entry && typeof entry === 'object' ? entry.score : entry) : NaN;
+        const val = Number.isFinite(raw) ? raw : '';
         if (val !== '') { rowTotal += val; rowCount++; colAvgs[ci].sum += val; colAvgs[ci].count++; }
         const cc = val !== '' ? getCotInputColor(val, mx) : '';
         tbody += `<td style="padding:2px 3px;"><input class="cot-score-input${cc ? ' '+cc : ''}" type="number" min="0" max="${mx}" value="${val !== '' ? val : ''}" data-student-id="${sid}" data-sub="${normalizeSubjectKey(sb)}" data-subject="${sk}" data-col="${ci}" readonly title="Double-cliquez pour modifier" ondblclick="enableCotScoreEdit(this)" onblur="this.readOnly=true" oninput="onCotInputChange(this)" onkeydown="onCotInputKeydown(event,this)"></td>`;
       });
       if (rowCount) { classTotal += rowTotal; classCount++; }
-      const pct = rowCount && typeMax ? (rowTotal / typeMax) * 100 : null;
+      const pct = rowCount && totalMax ? rowTotal / totalMax * 100 : null;
       const mention = pct !== null ? getCotMentionBadge(pct) : null;
       tbody += `<td><strong>${rowCount ? rowTotal : '—'}</strong></td><td>${mention ? `<span class="${mention.cls}">${mention.label}</span>` : '—'}</td></tr>`;
     });
@@ -14843,6 +14840,25 @@
     try {
       const table = document.getElementById('cotationTable');
       const print = document.getElementById('cotationPrintArea');
+      const exportTable = table.cloneNode(true);
+      exportTable.removeAttribute('style');
+      exportTable.style.cssText = 'width:100%;min-width:0;max-width:100%;table-layout:fixed;border-collapse:collapse;';
+      if (subject === 'all') {
+        const subColumnCount = Object.values(COTATION_SUBJECTS).reduce((sum, item) => sum + item.subBranches.length, 0);
+        const subColumnWidth = 63.5 / Math.max(1, subColumnCount);
+        const colgroup = document.createElement('colgroup');
+        [3.5, 16, 5, ...Array(subColumnCount).fill(subColumnWidth), 6, 6].forEach(width => {
+          const col = document.createElement('col'); col.style.width = width + '%'; colgroup.appendChild(col);
+        });
+        exportTable.insertBefore(colgroup, exportTable.firstChild);
+      }
+      exportTable.querySelectorAll('input[data-student-id]').forEach(input => {
+        const value = (input.value || '').trim();
+        const cellValue = document.createElement('span');
+        cellValue.textContent = value;
+        cellValue.style.cssText = 'display:inline-block;box-sizing:border-box;width:100%;min-height:5mm;padding:1px 2px;border:1px solid #cbd5e1;border-radius:3px;font-size:inherit;';
+        input.replaceWith(cellValue);
+      });
       print.style.display = 'block';
       const now = new Date();
       const dateStr = now.toLocaleDateString('fr-FR');
@@ -14850,10 +14866,19 @@
       const tab = getCotationPeriodTabs().find(t => t.period === cotationState.period);
       const periodLabel = tab ? `${tab.label} — ${tab.monthLabel}` : getCotMonthLabel(month);
       print.innerHTML = `<style>
-        .cot-pdf { font-family:Nunito,sans-serif;background:#fff;padding:6mm;font-size:8pt;color:#1a1a1a; }
-        .cot-pdf table { width:100%;border-collapse:collapse;font-size:7.5pt; }
-        .cot-pdf th,.cot-pdf td { border:1px solid #cbd5e1;padding:3px 5px;text-align:center; }
+        .cot-pdf { font-family:Nunito,sans-serif;background:#fff;padding:2mm;font-size:7pt;color:#1a1a1a;box-sizing:border-box;width:${subject === 'all' ? '291mm' : '204mm'};max-width:100%;overflow:hidden; }
+        .cot-pdf table { width:100%!important;max-width:100%!important;min-width:0!important;table-layout:fixed!important;border-collapse:collapse;font-size:6.5pt; }
+        .cot-pdf th,.cot-pdf td { border:1px solid #cbd5e1;padding:1px 2px;text-align:center;overflow-wrap:anywhere;word-break:break-word; }
         .cot-pdf th { background:#0f3d72;color:#fff; }
+        .cot-pdf-all table th,.cot-pdf-all table td { min-width:0!important;max-width:none!important;white-space:normal!important; }
+        .cot-pdf-all table thead tr:nth-child(2) th { font-size:5pt;padding:1px;line-height:1.05; }
+        .cot-pdf-all table tbody td:nth-child(n+4) { font-size:5.5pt;padding:1px; }
+        .cot-pdf-all table tbody td:nth-child(2) { text-align:left;font-size:6pt; }
+        .cot-pdf-all table tr { page-break-inside:avoid;break-inside:avoid; }
+        .cot-pdf-all .info-grid { grid-template-columns:repeat(4,minmax(0,1fr));gap:2px;font-size:6.5pt;margin-bottom:2mm; }
+        .cot-pdf-all .info-cell { padding:2px 4px;min-width:0;overflow-wrap:anywhere; }
+        .cot-pdf-all .info-cell strong { font-size:6pt; }
+        .cot-pdf-single table th,.cot-pdf-single table td { font-size:7pt;padding:2px 3px; }
         .cot-pdf th.sub { background:#1a5ca8; }
         .cot-pdf tr:nth-child(even) td { background:#f0f4f9; }
         .cot-pdf .avg-row td { background:#e2e8f0!important;font-style:italic;font-weight:700; }
@@ -14862,7 +14887,7 @@
         .info-cell { border:1px solid #cbd5e1;padding:3px 6px; }
         .info-cell strong { color:#0f3d72;display:block;font-size:.65rem; }
       </style>
-      <div class="cot-pdf">
+      <div class="cot-pdf ${subject === 'all' ? 'cot-pdf-all' : 'cot-pdf-single'}">
         <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:2px solid #0f3d72;padding-bottom:5px;margin-bottom:5px;">
           <img src="asset/img/logo_eden.png" alt="logo" style="height:50px;">
           <div style="text-align:center;flex:1;">
@@ -14881,15 +14906,16 @@
           <div class="info-cell"><strong>PÉRIODE:</strong>${periodLabel}</div>
           <div class="info-cell"><strong>ANNÉE:</strong>${academicYear || '2025-2026'}</div>
         </div>
-        ${table.outerHTML}
+        ${exportTable.outerHTML}
         <div class="cot-pdf-footer">
           <span>Eden Family School — Kigali, Rwanda</span>
           <span>Fiche générée le ${dateStr} à ${timeStr}</span>
-          <span>Page 1 / 1</span>
+          <span>Fiche de cotation officielle</span>
         </div>
       </div>`;
       await html2pdf().set({
-        margin: [8, 6, 10, 6],
+        margin: subject === 'all' ? [3, 3, 8, 3] : [8, 6, 10, 6],
+        pagebreak: { mode: ['css', 'legacy'], avoid: ['tr'] },
         filename: `Cotation_${normalizeSubjectKey(subject)}_${month}_${normalizeSubjectKey(className)}.pdf`,
         image: { type: 'jpeg', quality: 0.98 },
         html2canvas: { scale: 2, useCORS: true },
@@ -15502,7 +15528,7 @@ async function populateCotQuickSelects() {
     students = students.filter(st => areClassesCompatible(st.classes || st.classe || st.class || "", [cotationState.className]));
   }
   const previous = studentSel.value;
-  studentSel.innerHTML = '<option value="">— Choisir un élève —</option>';
+  studentSel.innerHTML = '<option value="all">— Tous les élèves —</option>';
   students.forEach(st => {
     const id = st._id || st.id;
     if (!id) return;
@@ -15533,7 +15559,12 @@ async function populateCotQuickSelects() {
 
 async function loadAndRenderCotationTable() {
   const state = cotationState;
-  const data = await loadCotationData(state.subject, state.month, state.type, state.className);
+  const table = document.getElementById("cotationTable");
+
+  // Rafraîchir d'abord la liste des élèves pour que la sélection "Tous les élèves"
+  // soit toujours disponible, même après un changement de classe ou de matière.
+  await populateCotQuickSelects();
+
   let students = allStudents || [];
   if (currentTeacher || (typeof auth !== "undefined" && auth.currentUser)) {
     students = await getAccessibleStudents(students);
@@ -15541,15 +15572,52 @@ async function loadAndRenderCotationTable() {
   if (state.className) {
     students = students.filter(st => areClassesCompatible(st.classes || st.classe || st.class || "", [state.className]));
   }
-  const table = document.getElementById("cotationTable");
+
+  const studentSelect = document.getElementById("cotQuickStudent");
+  let selectedStudentId = studentSelect?.value || "all";
+  const validStudentIds = new Set(students.map(st => String(st._id || st.id)));
+  if (selectedStudentId !== "all" && !validStudentIds.has(String(selectedStudentId))) {
+    selectedStudentId = "all";
+    if (studentSelect) studentSelect.value = "all";
+  }
+
+  let data;
+  if (state.subject === "all") {
+    // Charger chaque matière pour la classe, le trimestre et le type sélectionnés.
+    const bySubject = {};
+    const subjects = Object.keys(COTATION_SUBJECTS);
+    await Promise.all(subjects.map(async subject => {
+      try {
+        const assessmentId = state.type === "EX" ? "exam" : (state.assessmentId || "test_1");
+        const path = getCotationV2AssessmentPath(state.className, subject, state.trimestre, state.type, assessmentId);
+        const snap = await db.ref(path).once("value");
+        const record = snap.val() || {};
+        bySubject[subject] = record.entries || {};
+      } catch (error) {
+        console.warn("Chargement de la matière impossible:", subject, error);
+        bySubject[subject] = {};
+      }
+    }));
+    data = { bySubject };
+  } else {
+    data = await loadCotationData(state.subject, state.month, state.type, state.className);
+  }
+
+  // "Tous les élèves" affiche toute la classe; un élève précis filtre uniquement sa ligne.
+  if (selectedStudentId !== "all") {
+    students = students.filter(st => String(st._id || st.id) === String(selectedStudentId));
+  }
+
   if (!students.length && table) {
-    table.innerHTML = '<tbody><tr><td style="padding:24px;text-align:center;color:#b45309;">Aucun élève trouvé pour cette classe. Vérifiez la classe attribuée à votre compte enseignant.</td></tr></tbody>';
+    table.innerHTML = '<tbody><tr><td style="padding:24px;text-align:center;color:#b45309;">Aucun élève trouvé pour cette sélection.</td></tr></tbody>';
   } else if (state.subject === "all") {
     renderAllSubjectsTable(students, data);
   } else {
     renderCotationSubjectTable(state.subject, students, data);
   }
-  await populateCotQuickSelects();
+}
+function onCotQuickStudentChange() {
+  loadAndRenderCotationTable();
 }
 
 const _initCotationPageStudentFixOriginal = initCotationPage;
@@ -15692,8 +15760,8 @@ async function populateCotQuickSelects() {
   const subSel = document.getElementById("cotQuickSubBranch");
   if (!studentSel || !subSel) return;
   const students = await getCotationStudentsForCurrentClass();
-  const previous = studentSel.value;
-  studentSel.innerHTML = '<option value="">- Choisir un élève -</option>';
+  const previous = studentSel.value || "all";
+  studentSel.innerHTML = '<option value="all">— Tous les élèves —</option>';
   students.forEach(st => {
     const id = st._id || st.id;
     if (!id) return;
@@ -15724,17 +15792,48 @@ async function populateCotQuickSelects() {
 
 const _loadAndRenderCotationTableSelectorFixOriginal = loadAndRenderCotationTable;
 loadAndRenderCotationTable = async function() {
-  const data = await loadCotationData(cotationState.subject, cotationState.month, cotationState.type, cotationState.className);
-  const students = await getCotationStudentsForCurrentClass();
+  // Charger d'abord tous les élèves de la classe puis conserver "Tous les élèves" par défaut.
+  await populateCotQuickSelects();
+  let students = await getCotationStudentsForCurrentClass();
+  const studentSelect = document.getElementById("cotQuickStudent");
+  const selectedId = studentSelect?.value || "all";
+  const validIds = new Set(students.map(st => String(st._id || st.id)));
+  const effectiveSelectedId = selectedId !== "all" && validIds.has(String(selectedId)) ? String(selectedId) : "all";
+  if (studentSelect && effectiveSelectedId !== selectedId) studentSelect.value = "all";
+
   const table = document.getElementById("cotationTable");
-  if (!students.length && table) {
-    table.innerHTML = '<tbody><tr><td style="padding:24px;text-align:center;color:#b45309;">Aucun élève trouvé dans cette classe. Vérifiez la classe sélectionnée et les élèves enregistrés.</td></tr></tbody>';
-  } else if (cotationState.subject === "all") {
+  if (!students.length) {
+    if (table) table.innerHTML = '<tbody><tr><td style="padding:24px;text-align:center;color:#b45309;">Aucun élève trouvé dans cette classe. Vérifiez la classe sélectionnée et les élèves enregistrés.</td></tr></tbody>';
+    return;
+  }
+
+  // Charger les notes de CHAQUE matière lorsque "Toutes matières" est sélectionné.
+  let data;
+  if (cotationState.subject === "all") {
+    const bySubject = {};
+    await Promise.all(Object.keys(COTATION_SUBJECTS).map(async subject => {
+      try {
+        const record = await loadCotationData(subject, cotationState.month, cotationState.type, cotationState.className);
+        bySubject[subject] = record?.entries || {};
+      } catch (error) {
+        console.error("Erreur de chargement des notes pour " + subject, error);
+        bySubject[subject] = {};
+      }
+    }));
+    data = { bySubject };
+  } else {
+    data = await loadCotationData(cotationState.subject, cotationState.month, cotationState.type, cotationState.className);
+  }
+
+  // Afficher tous les élèves ensemble, ou uniquement celui choisi dans la liste.
+  if (effectiveSelectedId !== "all") {
+    students = students.filter(st => String(st._id || st.id) === effectiveSelectedId);
+  }
+  if (cotationState.subject === "all") {
     renderAllSubjectsTable(students, data);
   } else {
     renderCotationSubjectTable(cotationState.subject, students, data);
   }
-  await populateCotQuickSelects();
 };
 /* ===== END COTATION SELECTOR + TRUE TEST AVERAGE FIX ===== */
 
