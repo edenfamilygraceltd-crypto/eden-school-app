@@ -1025,6 +1025,7 @@ body.bulletin-preview-active .bulletin-preview-toolbar{display:flex;}
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:16px 0;">
         <input id="myclass-search" type="search" placeholder="Rechercher un élève..." oninput="renderMyClass()" style="flex:1;min-width:200px;padding:10px;border-radius:8px;">
         <select id="myclass-class-filter" onchange="renderMyClass()" style="padding:10px;border-radius:8px;"><option value="">Toutes mes classes</option></select>
+        <button class="btn btn-gold" type="button" onclick="openAddMyClassStudent()"><i class="fa-solid fa-user-plus"></i> Ajouter un élève</button>
         <button class="btn myclass-export-btn" type="button" onclick="exportMyClassPDF()"><i class="fa-solid fa-file-pdf"></i> Exporter PDF</button><button class="btn btn-ghost" onclick="loadStudents().then(loadMyClassView)"><i class="fa-solid fa-rotate"></i> Actualiser</button>
       </div>
       <div class="table-wrap"><table class="notes-table"><thead><tr><th>Nom complet</th><th>Classe</th><th>Sexe</th><th>Parent / Téléphone</th><th>SDMS CODE</th><th>Actions</th></tr></thead><tbody id="myclass-table-body"><tr><td colspan="6" style="text-align:center;padding:20px;">Chargement des élèves…</td></tr></tbody></table></div>
@@ -1493,6 +1494,44 @@ function myClassFormModal({title,description='',fields=[],confirmText='Enregistr
 async function myClassConfirmModal({title,description,confirmText='Confirmer',danger=false}){
   const result=await myClassFormModal({title,description,confirmText,danger,fields:[]});
   return result!==null;
+}
+
+async function openAddMyClassStudent(){
+  if(!auth.currentUser){toast('Connectez-vous avant d’ajouter un élève.','error');return;}
+  const teacher=currentTeacher||{};
+  const branch=String(teacher.branch||teacher.branche||teacher.schoolBranch||teacher.branchName||'').trim();
+  let assigned=teacher.classes||teacher.classe||teacher.class||[];
+  assigned=Array.isArray(assigned)?assigned:String(assigned).split(',');
+  assigned=[...new Set(assigned.map(c=>String(c||'').trim()).filter(Boolean))];
+  if(!branch){toast('La branche de votre profil enseignant est introuvable.','error');return;}
+  if(!assigned.length){toast('Aucune classe ne vous est assignée. Contactez la Direction.','error');return;}
+  const activeFilter=document.getElementById('myclass-class-filter')?.value||'';
+  const form=await myClassFormModal({title:'Ajouter un élève',description:'Le nouvel élève sera enregistré dans votre branche et dans la classe choisie.',confirmText:'Enregistrer l’élève',fields:[
+    {name:'name',label:'Nom complet de l’élève',required:true,placeholder:'Prénom et nom'},
+    {name:'className',label:'Classe',type:'select',value:assigned.includes(activeFilter)?activeFilter:assigned[0],options:assigned.map(c=>({value:c,label:c}))},
+    {name:'gender',label:'Sexe',type:'select',value:'',options:[{value:'',label:'Sélectionner'},{value:'M',label:'Garçon'},{value:'F',label:'Fille'}]},
+    {name:'sdms',label:'Code SDMS',placeholder:'Code SDMS (facultatif)'},
+    {name:'parent',label:'Nom du parent / tuteur'},
+    {name:'phone',label:'Téléphone du parent',type:'tel'},
+    {name:'address',label:'Adresse'},
+    {name:'email',label:'Adresse e-mail du parent',type:'email'}
+  ]});
+  if(!form)return;
+  const name=form.name.trim();
+  if(!name){toast('Veuillez saisir le nom complet de l’élève.','error');return;}
+  const parts=name.split(/\s+/),firstName=parts.shift()||'',lastName=parts.join(' ');
+  const now=new Date().toISOString();
+  const record={name,firstName,lastName,classe:form.className,class:form.className,classes:form.className,branch,branche:branch,schoolBranch:branch,section:teacher.section||teacher.sectionName||teacher.branchSection||'primaire',gender:form.gender,sdmsCode:form.sdms.trim(),sdms_code:form.sdms.trim(),parentName:form.parent.trim(),parent:form.parent.trim(),phone:form.phone.trim(),phoneParent:form.phone.trim(),address:form.address.trim(),adresse:form.address.trim(),email:form.email.trim(),teacherId:auth.currentUser.uid,teacherName:teacherName(teacher),academicYear:getSchoolYear(),status:'active',createdAt:now,updatedAt:now,createdBy:auth.currentUser.uid};
+  try{
+    const ref=db.ref('students').push();
+    await ref.set(record);
+    toast('Élève ajouté avec succès dans '+form.className+'.','success');
+    await loadStudents();
+    await loadMyClassView();
+  }catch(error){
+    console.error('Erreur ajout élève My Class:',error);
+    toast('Impossible d’ajouter l’élève : '+(error.message||error),'error');
+  }
 }
 
 async function editMyClassStudent(studentId){
