@@ -214,6 +214,39 @@ app.get('/api/health', (req, res) => {
 });
 
 
+app.post('/api/admin/update-account', async (req, res) => {
+  try {
+    const bearer = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    if (!bearer) return res.status(401).json({ success: false, error: 'Authentification requise.' });
+    const caller = await admin.auth().verifyIdToken(bearer);
+    const callerSnap = await db.ref('users/' + caller.uid).once('value');
+    const role = String((callerSnap.val() || {}).role || '').toLowerCase();
+    if (role !== 'it admin' && role !== 'admin') return res.status(403).json({ success: false, error: 'Accès refusé.' });
+    const { uid, email, password, displayName } = req.body || {};
+    if (!uid || !email) return res.status(400).json({ success: false, error: 'UID et email requis.' });
+    if (password && String(password).length < 6) return res.status(400).json({ success: false, error: 'Mot de passe trop court.' });
+    const authChanges = { email: String(email).trim().toLowerCase() };
+    if (password) authChanges.password = String(password);
+    if (displayName) authChanges.displayName = String(displayName).trim();
+    await admin.auth().updateUser(String(uid), authChanges);
+    const updates = { email: authChanges.email, updatedAt: new Date().toISOString() };
+    if (displayName) { updates.nom = String(displayName).trim(); updates.name = String(displayName).trim(); }
+    const paths = ['users/', 'directors/', 'teachers/', 'secretaries/', 'accountant/'];
+    const patch = {};
+    for (const prefix of paths) {
+      const pathKey = prefix + uid;
+      const snap = await db.ref(pathKey).once('value');
+      if (snap.exists()) patch[pathKey] = updates;
+    }
+    if (Object.keys(patch).length) await db.ref().update(patch);
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Admin account update failed:', error);
+    res.status(error.code === 'auth/user-not-found' ? 404 : error.code === 'auth/email-already-exists' ? 409 : 500)
+      .json({ success: false, error: error.message || 'Erreur serveur.' });
+  }
+});
+
 app.post('/api/account-invite-create', async (req, res) => {
   try {
     const { token, password } = req.body || {};

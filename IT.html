@@ -979,7 +979,8 @@ a:hover{color:#1d4ed8}
                             </div>
                             <div class="space-y-2">
                                 <label class="block text-sm font-medium text-secondary-700">Rôle *</label>
-                                <select id="createRole" class="w-full px-4 py-3 border border-secondary-300 rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent bg-white" required>
+                                <select id="createRole" class="w-full px-4 py-3 border border-secondary-300 rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent bg-white" required
+                                    onchange="document.getElementById('secretaryFields').classList.toggle('hidden', this.value !== 'secretary'); document.getElementById('createSecretaryBranch').required = this.value === 'secretary';">
                                     <option value="">Sélectionner un rôle</option>
                                     <option value="Directeur">Directeur</option>
                                     <option value="secretary">secretary</option>
@@ -1053,6 +1054,24 @@ a:hover{color:#1d4ed8}
                                         <option value="kimisagara">Kimisagara</option>
                                     </select>
                                 </div>
+                            </div>
+                        </div>
+
+                        <!-- Affectation de la secrétaire à une branche -->
+                        <div id="secretaryFields" class="hidden mt-6 p-4 bg-emerald-50 rounded-lg border border-emerald-200">
+                            <h3 class="text-lg font-semibold text-secondary-800 mb-2 flex items-center gap-2">
+                                <i class="fas fa-building text-emerald-700"></i>
+                                Affectation de la Secrétaire
+                            </h3>
+                            <p class="text-sm text-secondary-600 mb-4">Choisissez la branche dans laquelle cette secrétaire travaillera.</p>
+                            <div class="space-y-2">
+                                <label class="block text-sm font-medium text-secondary-700">Branche *</label>
+                                <select id="createSecretaryBranch" class="w-full px-4 py-3 border border-secondary-300 rounded-lg bg-white">
+                                    <option value="">Sélectionner une branche</option>
+                                    <option value="kacyiru">Eden Family School Kacyiru</option>
+                                    <option value="gisozi">Eden Family School Gisozi</option>
+                                    <option value="kimisagara">Eden Family School Kimisagara</option>
+                                </select>
                             </div>
                         </div>
 
@@ -2048,6 +2067,7 @@ a:hover{color:#1d4ed8}
                 let teacherBranch = '';
                 let directorLevel = '';
                 let directorBranch = '';
+                let secretaryBranch = '';
                 
                 // Validation
                 if (!name || !email || !password || !confirmPassword || !role) {
@@ -2085,6 +2105,15 @@ a:hover{color:#1d4ed8}
                     directorBranch = document.getElementById('createDirectorBranch')?.value || '';
                     if (!directorLevel || !directorBranch) {
                         showToast('Veuillez sélectionner le niveau scolaire et la branche du directeur', 'error');
+                        setButtonLoading(submitBtn, false);
+                        return;
+                    }
+                }
+
+                if (role === 'secretary') {
+                    secretaryBranch = document.getElementById('createSecretaryBranch')?.value || '';
+                    if (!secretaryBranch) {
+                        showToast('Veuillez sélectionner la branche de la secrétaire', 'error');
                         setButtonLoading(submitBtn, false);
                         return;
                     }
@@ -2143,6 +2172,11 @@ a:hover{color:#1d4ed8}
                         branche: directorBranch,
                         educationLevel: directorLevel,
                         branch: directorBranch
+                    }),
+                    ...(role === 'secretary' && {
+                        branche: secretaryBranch,
+                        branch: secretaryBranch,
+                        branchId: secretaryBranch
                     })
                 });
 
@@ -2160,6 +2194,25 @@ a:hover{color:#1d4ed8}
                         educationLevel: directorLevel,
                         branch: directorBranch,
                         branche: directorBranch,
+                        telephone: phone || '',
+                        status: 'active',
+                        createdAt: new Date().toISOString(),
+                        createdBy: state.currentUser?.nom || 'System'
+                    });
+                }
+
+                // Le portail Secrétaire lit également le profil dédié /secretaries/{uid}.
+                if (role === 'secretary') {
+                    await window.rtdbSet(window.rtdbRef(window.rtdb, `secretaries/${userId}`), {
+                        uid: userId,
+                        userId: userId,
+                        name: name,
+                        nom: name,
+                        email: email,
+                        role: 'secretary',
+                        branch: secretaryBranch,
+                        branche: secretaryBranch,
+                        branchId: secretaryBranch,
                         telephone: phone || '',
                         status: 'active',
                         createdAt: new Date().toISOString(),
@@ -2193,6 +2246,9 @@ a:hover{color:#1d4ed8}
                 directorFields?.classList.add('hidden');
                 document.getElementById('createDirectorLevel').required = false;
                 document.getElementById('createDirectorBranch').required = false;
+                const secretaryFields = document.getElementById('secretaryFields');
+                secretaryFields?.classList.add('hidden');
+                document.getElementById('createSecretaryBranch').required = false;
 
                 // Afficher un message de succès
                 const successMessage = alertResult.success
@@ -2212,6 +2268,12 @@ a:hover{color:#1d4ed8}
                 };
 
                 // Ajouter les informations spécifiques aux enseignants
+                if (role === 'secretary') {
+                    newAccount.branch = secretaryBranch;
+                    newAccount.branche = secretaryBranch;
+                    newAccount.branchId = secretaryBranch;
+                }
+
                 if (role === 'teacher') {
                     newAccount.niveau = teacherLevel;
                     newAccount.classe = teacherClassName;
@@ -3543,6 +3605,10 @@ a:hover{color:#1d4ed8}
                             <input type="email" id="editEmail" value="${user.email}" class="w-full px-4 py-2 border border-secondary-300 rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent" required>
                         </div>
                         <div>
+                            <label class="block text-sm font-medium text-secondary-700 mb-1">Nouveau mot de passe (laisser vide pour conserver l'ancien)</label>
+                            <input type="password" id="editPassword" minlength="6" autocomplete="new-password" class="w-full px-4 py-2 border border-secondary-300 rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent" placeholder="Minimum 6 caractères">
+                        </div>
+                        <div>
                             <label class="block text-sm font-medium text-secondary-700 mb-1">Rôle *</label>
                             <select id="editRole" class="w-full px-4 py-2 border border-secondary-300 rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent" required>
                                 <option value="Directeur" ${user.role === 'Directeur' ? 'selected' : ''}>Directeur</option>
@@ -3613,6 +3679,7 @@ a:hover{color:#1d4ed8}
             try {
                 const name = document.getElementById('editName').value?.trim();
                 const email = document.getElementById('editEmail').value?.trim();
+                const password = document.getElementById('editPassword')?.value || '';
                 const role = document.getElementById('editRole').value;
                 const phone = document.getElementById('editPhone').value?.trim();
                 const branch = document.getElementById('editBranch')?.value || '';
@@ -3639,7 +3706,27 @@ a:hover{color:#1d4ed8}
                     return;
                 }
 
-                // Mettre à jour dans Firebase
+                if (password && password.length < 6) {
+                    showToast('Le mot de passe doit contenir au moins 6 caractères', 'error');
+                    return;
+                }
+
+                // Mettre à jour Firebase Authentication via le serveur sécurisé (Admin SDK).
+                // Le mot de passe n'est jamais enregistré dans Realtime Database.
+                const signedInUser = window.auth?.currentUser;
+                if (!signedInUser) throw new Error('Session Firebase expirée. Reconnectez-vous.');
+                const idToken = await signedInUser.getIdToken(true);
+                const authUpdateResponse = await fetch('/api/admin/update-account', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${idToken}` },
+                    body: JSON.stringify({ uid: userId, email, password: password || undefined, displayName: name })
+                });
+                const authUpdateResult = await authUpdateResponse.json().catch(() => ({}));
+                if (!authUpdateResponse.ok || !authUpdateResult.success) {
+                    throw new Error(authUpdateResult.error || 'Échec de mise à jour Firebase Authentication.');
+                }
+
+                // Synchroniser ensuite les données de profil dans Realtime Database.
                 await window.rtdbUpdate(window.rtdbRef(window.rtdb, `users/${userId}`), {
                     nom: name,
                     email: email,

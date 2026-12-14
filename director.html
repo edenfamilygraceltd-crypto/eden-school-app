@@ -4069,6 +4069,9 @@
         // Afficher le modal de création d'élève
         function showCreateStudentModal() {
             populateStudentClassSelect();  // Remplir les classes de manière dynamique
+            const branchInput=document.getElementById('studentBranch'); if(branchInput){branchInput.disabled=false;branchInput.value=requireDirectorBranch();}
+            const classInput=document.getElementById('studentClass'); if(classInput)classInput.disabled=false;
+            const title=document.querySelector('#createStudentModal .modal-title');if(title)title.textContent='Ajouter Nouvel Élève';
             document.getElementById('createStudentModal').style.display = 'flex';
         }
 
@@ -6978,6 +6981,7 @@
                     date: new Date().toLocaleDateString('fr-FR'), time: new Date().toLocaleTimeString('fr-FR', {hour:'2-digit',minute:'2-digit'}), timestamp: Date.now()
                 });
                 closeModal('createStudentModal'); loadStudents(); loadDashboardData();
+                if (document.getElementById('myClass')?.classList.contains('active')) setTimeout(renderDirectorMyClass, 250);
                 showNotification('Succès', fullName + ' a été inscrit dans ' + directorBranchLabel() + '.', 'success');
             } catch (error) { console.error(error); showNotification('Erreur', error.message || 'Inscription impossible.', 'error'); }
         }
