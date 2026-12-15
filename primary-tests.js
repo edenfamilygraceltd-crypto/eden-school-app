@@ -2,7 +2,7 @@
 (function(){
   'use strict';
   const $=id=>document.getElementById(id);
-  const SUBJECTS_PRIMARY=SUBJECTS.map((s,i)=>({key:'subject_'+i,name:s.name,testMax:Number(s.testMax),examMax:Number(s.exMax)}));
+  const subjectsPrimary=()=>SUBJECTS.map((s,i)=>({key:'subject_'+i,name:s.name,testMax:Number(s.testMax),examMax:Number(s.exMax)}));
   const state={students:[],testId:'test_1',testLabel:'Test 1',testScores:{},examScores:{},testPalmares:false,timers:{},busy:false,academicYear:''};
   const esc=v=>String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const norm=v=>String(v||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,'');
@@ -31,7 +31,7 @@
   }
   const branchForClass=cls=>teacherBranch()||branchOf(state.students.find(s=>norm(classOf(s))===norm(cls))||{});
   const pathSegment=v=>String(v||'').trim().replace(/[.#$\\/\\[\\]]/g,'_')||'unknown';
-  const basePath=(type,cls,trim)=>'primary_tests/'+pathSegment(branchForClass(cls)||teacherBranch())+'/'+pathSegment(currentYear())+'/'+pathSegment(cls)+'/T'+trim;
+  const basePath=(type,cls,trim)=>(isUpperLevelTeacher()?'primary_upper_tests':'primary_tests')+'/'+pathSegment(branchForClass(cls)||teacherBranch())+'/'+pathSegment(currentYear())+'/'+pathSegment(cls)+'/T'+trim;
   async function ensureTermMeta(cls,trim){
     const path=basePath('tests',cls,trim)+'/_meta';
     const uid=auth.currentUser?.uid||'';
@@ -40,7 +40,7 @@
   const testCollectionPath=(cls,trim)=>basePath('tests',cls,trim)+'/tests';
   const examPath=(cls,trim)=>basePath('exam',cls,trim)+'/exam';
   const scoreKey=sub=>sub.key;
-  const maxFor=(sub,type)=>type==='tests'?Number(sub.testMax)/2:sub.examMax;
+  const maxFor=(sub,type)=>isUpperLevelTeacher()?Number(type==='tests'?sub.testMax:sub.examMax):(type==='tests'?Number(sub.testMax)/2:sub.examMax);
   const formatPoints=value=>Number.isInteger(Number(value))?String(Number(value)):Number(value).toLocaleString('fr-FR',{maximumFractionDigits:2});
   const status=(type,msg)=>{const el=$(pagePrefix(type)+'-status');if(el)el.textContent=msg};
   const mention=p=>p>=80?'TRÈS BIEN':p>=70?'BIEN':p>=60?'ASSEZ BIEN':p>=50?'PASSABLE':'INSUFFISANT';
@@ -79,7 +79,7 @@
   function fillQuickOptions(type){
     const pre=pagePrefix(type),stu=$(pre+'-quick-student'),sub=$(pre+'-quick-subject');
     if(stu){const old=stu.value;stu.innerHTML='<option value="">— Choisir un élève —</option>'+state.students.filter(s=>!currentClass(type)||norm(classOf(s))===norm(currentClass(type))).map(s=>'<option value="'+esc(studentId(s))+'">'+esc(studentName(s))+'</option>').join('');if([...stu.options].some(o=>o.value===old))stu.value=old;}
-    if(sub){const old=sub.value;sub.innerHTML=SUBJECTS_PRIMARY.map(s=>'<option value="'+s.key+'">'+esc(s.name)+' (/'+maxFor(s,type)+')</option>').join('');if([...sub.options].some(o=>o.value===old))sub.value=old;}
+    if(sub){const old=sub.value;sub.innerHTML=subjectsPrimary().map(s=>'<option value="'+s.key+'">'+esc(s.name)+' (/'+maxFor(s,type)+')</option>').join('');if([...sub.options].some(o=>o.value===old))sub.value=old;}
   }
   function currentScores(type){return type==='tests'?state.testScores:state.examScores}
   function setCurrentScores(type,data){if(type==='tests')state.testScores=data||{};else state.examScores=data||{};}
@@ -87,7 +87,7 @@
   function activeTestRef(cls,trim){return testCollectionPath(cls,trim)+'/'+state.testId;}
   function renderTable(type){
     const pre=pagePrefix(type),head=$(pre+'-table-head'),body=$(pre+'-table-body');if(!head||!body)return;
-    const subs=SUBJECTS_PRIMARY,cls=currentClass(type),list=state.students.filter(s=>norm(classOf(s))===norm(cls)),scores=currentScores(type);
+    const subs=subjectsPrimary(),cls=currentClass(type),list=state.students.filter(s=>norm(classOf(s))===norm(cls)),scores=currentScores(type);
     const totalMax=subs.reduce((sum,s)=>sum+maxFor(s,type),0);
     head.innerHTML='<tr><th>N°</th><th style="text-align:left;min-width:190px">NOM COMPLET</th><th>CLASSE</th>'+subs.map(s=>'<th>'+esc(s.name)+'<br><small>/'+maxFor(s,type)+'</small></th>').join('')+'<th>TOTAL<br>/'+totalMax+'</th><th>MENTION</th><th>BULLETIN TEST</th></tr>';
     if(!cls||!list.length){body.innerHTML='<tr><td colspan="'+(subs.length+6)+'" class="pa-empty">Aucun élève primaire assigné à cette classe.</td></tr>';if($(pre+'-count'))$(pre+'-count').textContent='0 élève';return;}
@@ -111,10 +111,10 @@
   }
   function updateRow(type,sid){
     const pre=pagePrefix(type),row=$(pre+'-table-body')?.querySelector('tr input[data-sid="'+CSS.escape(sid)+'"]')?.closest('tr');if(!row)return;
-    const totalMax=SUBJECTS_PRIMARY.reduce((s,x)=>s+maxFor(x,type),0);let total=0,filled=0;
+    const totalMax=subjectsPrimary().reduce((s,x)=>s+maxFor(x,type),0);let total=0,filled=0;
     row.querySelectorAll('input[data-sid]').forEach(inp=>{if(inp.value!==''){total+=Number(inp.value)||0;filled++;}});
     const cell=$(pre+'-total-'+sid);if(cell)cell.textContent=filled?total.toFixed(1).replace(/\.0$/,''):'—';
-    const mentionCell=row.children[SUBJECTS_PRIMARY.length+4];
+    const mentionCell=row.children[subjectsPrimary().length+4];
     if(mentionCell)mentionCell.innerHTML=filled?'<span class="pa-mention">'+mention(total/totalMax*100)+'</span>':'—';
   }
   function getTypeRecordPath(type){
@@ -135,7 +135,7 @@
         state.testId=list.some(t=>t.id===prev)?prev:list[0].id;sel.value=state.testId;
         state.testLabel=list.find(t=>t.id===state.testId)?.label||list.find(t=>t.id===state.testId)?.name||'Test 1';
         const active=data[state.testId]||{};state.testScores=active.scores||{};const rankSnap=await db.ref(testPalmaresPath(cls,trim,state.testId)).once('value');state.testPalmares=rankSnap.exists();
-        $('pt-test-info').textContent='Test actif : '+state.testLabel+' • Notes sur '+SUBJECTS_PRIMARY.reduce((s,x)=>s+maxFor(x,'tests'),0)+' points maximum pour ce test. Deux tests sont prévus par trimestre.';
+        $('pt-test-info').textContent='Test actif : '+state.testLabel+' • Notes sur '+subjectsPrimary().reduce((s,x)=>s+maxFor(x,'tests'),0)+' points maximum pour ce test. Deux tests sont prévus par trimestre.';
       }else{
         const snap=await db.ref(examPath(cls,trim)).once('value'),record=snap.val()||{};
         state.examScores=record.scores||{};
@@ -187,7 +187,7 @@
     const v=value===''?'':Number(value),scores=currentScores(type);if(!scores[sid])scores[sid]={};
     if(v==='')delete scores[sid][key];else scores[sid][key]=v;
     const cls=classOf(state.students.find(s=>studentId(s)===sid)||{}),row=input.closest('tr');
-    if(row){let total=0,filled=0;row.querySelectorAll('input[data-sid]').forEach(i=>{if(i.value!==''){total+=Number(i.value)||0;filled++;}});const cell=$(pagePrefix(type)+'-total-'+sid);if(cell)cell.textContent=filled?total.toFixed(1).replace(/\.0$/,''):'—';const mentionCell=row.children[SUBJECTS_PRIMARY.length+4];const maxTotal=SUBJECTS_PRIMARY.reduce((s,x)=>s+maxFor(x,type),0);if(mentionCell)mentionCell.innerHTML=filled?'<span class="pa-mention">'+mention(total/maxTotal*100)+'</span>':'—';}
+    if(row){let total=0,filled=0;row.querySelectorAll('input[data-sid]').forEach(i=>{if(i.value!==''){total+=Number(i.value)||0;filled++;}});const cell=$(pagePrefix(type)+'-total-'+sid);if(cell)cell.textContent=filled?total.toFixed(1).replace(/\.0$/,''):'—';const mentionCell=row.children[subjectsPrimary().length+4];const maxTotal=subjectsPrimary().reduce((s,x)=>s+maxFor(x,type),0);if(mentionCell)mentionCell.innerHTML=filled?'<span class="pa-mention">'+mention(total/maxTotal*100)+'</span>':'—';}
     clearTimeout(state.timers[type+sid+key]);state.timers[type+sid+key]=setTimeout(()=>saveOneScore(type,sid,key,v).catch(e=>{console.error(e);status(type,'Erreur de sauvegarde : '+(e.message||e));}),700);
   }
   async function createTest(){
@@ -219,10 +219,10 @@
   function buildTestBulletinPage(st,records,rank,totalStudents){
     const sid=studentId(st),cls=classOf(st),branch=(branchOf(st)||teacherBranch()||'').toUpperCase();
     const tests=records.slice(0,2);
-    const totalsBySubject=SUBJECTS_PRIMARY.map(sub=>Number(sub.testMax));
+    const totalsBySubject=subjectsPrimary().map(sub=>Number(sub.testMax));
     const studentScores=tests.map(t=>t.scores?.[sid]||{});
     const maxTotal=totalsBySubject.reduce((a,b)=>a+b,0);
-    const total=SUBJECTS_PRIMARY.reduce((sum,sub)=>sum+tests.reduce((a,t)=>a+(Number(t.scores?.[sid]?.[sub.key])||0),0),0);
+    const total=subjectsPrimary().reduce((sum,sub)=>sum+tests.reduce((a,t)=>a+(Number(t.scores?.[sid]?.[sub.key])||0),0),0);
     const languageFlag=name=>{
       const n=norm(name);
       if(n.includes('anglais')||n.includes('english'))return '<svg class="language-flag" viewBox="0 0 30 20" aria-label="Drapeau anglais"><rect width="30" height="20" fill="#fff"/><path d="M0 0L30 20M30 0L0 20" stroke="#c8102e" stroke-width="4"/><path d="M0 0L30 20M30 0L0 20" stroke="#fff" stroke-width="2"/><path d="M15 0V20M0 10H30" stroke="#fff" stroke-width="7"/><path d="M15 0V20M0 10H30" stroke="#c8102e" stroke-width="4"/></svg>';
@@ -235,7 +235,7 @@
       if(n.includes('education')||n.includes('phys'))return '<svg class="subject-icon" viewBox="0 0 30 30" aria-label="Éducation physique"><circle cx="15" cy="15" r="12" fill="#fff" stroke="#173b79" stroke-width="1.8"/><path d="M8 5l4 5-2 5-5 1M22 5l-4 5 2 5 5 1M8 25l4-5-2-5M22 25l-4-5 2-5" fill="none" stroke="#173b79" stroke-width="1.8"/></svg>';
       return '';
     };
-    const rows=SUBJECTS_PRIMARY.map((sub,i)=>{
+    const rows=subjectsPrimary().map((sub,i)=>{
       const maxes=tests.map(()=>maxFor(sub,'tests'));
       const scores=studentScores.map(sc=>sc[sub.key]===undefined||sc[sub.key]===''?'—':Number(sc[sub.key]));
       const earned=scores.reduce((a,v)=>a+(v==='—'?0:Number(v)),0);
@@ -243,9 +243,9 @@
     }).join('');
     const maxTestHead=tests.map((t,i)=>'<th class="max-head">MAX TEST '+(i+1)+'</th>').join('');
     const scoreTestHead=tests.map((t,i)=>'<th class="score-head">POINTS OBTENUS '+(i+1)+'</th>').join('');
-    const maxGrand=SUBJECTS_PRIMARY.reduce((a,s)=>a+s.testMax,0);
-    const testGrand=tests.map(()=>SUBJECTS_PRIMARY.reduce((a,s)=>a+maxFor(s,'tests'),0));
-    const scoreGrand=tests.map((t,i)=>SUBJECTS_PRIMARY.reduce((a,s)=>a+(Number(t.scores?.[sid]?.[s.key])||0),0));
+    const maxGrand=subjectsPrimary().reduce((a,s)=>a+s.testMax,0);
+    const testGrand=tests.map(()=>subjectsPrimary().reduce((a,s)=>a+maxFor(s,'tests'),0));
+    const scoreGrand=tests.map((t,i)=>subjectsPrimary().reduce((a,s)=>a+(Number(t.scores?.[sid]?.[s.key])||0),0));
     const trimester=Number(currentTrim('tests'))||1,trimLabel=trimester===1?'1er':trimester===2?'2ème':'3ème';
     const pct=maxTotal?total/maxTotal*100:0;
     const logo=new URL('asset/img/teste1.png',location.href).href;
@@ -262,7 +262,7 @@
       const sid=studentId(st);
       for(let i=0;i<2;i++){
         const rec=records[i];
-        for(const sub of SUBJECTS_PRIMARY){
+        for(const sub of subjectsPrimary()){
           const raw=rec.scores?.[sid]?.[sub.key];
           if(raw===undefined||raw===null||raw==='')return 'Bulletin non disponible : '+studentName(st)+' n’a pas encore de note pour '+sub.name+' au Test '+(i+1)+'.';
           const value=Number(raw),max=maxFor(sub,'tests');
@@ -282,14 +282,14 @@
     }
   }
   function testClassRanking(list,records){
-    const totals=list.map(st=>({id:studentId(st),total:SUBJECTS_PRIMARY.reduce((sum,sub)=>sum+records.reduce((a,t)=>a+(Number(t.scores?.[studentId(st)]?.[sub.key])||0),0),0)})).sort((a,b)=>b.total-a.total);
+    const totals=list.map(st=>({id:studentId(st),total:subjectsPrimary().reduce((sum,sub)=>sum+records.reduce((a,t)=>a+(Number(t.scores?.[studentId(st)]?.[sub.key])||0),0),0)})).sort((a,b)=>b.total-a.total);
     return new Map(totals.map((x,i)=>[x.id,{rank:i+1,total:x.total}]));
   }
   async function printStudent(type,sid){
     const st=state.students.find(s=>studentId(s)===String(sid));if(!st)return;
     if(type!=='tests'){
-      const scores=currentScores(type)[sid]||{},totalMax=SUBJECTS_PRIMARY.reduce((a,s)=>a+maxFor(s,type),0),total=SUBJECTS_PRIMARY.reduce((a,s)=>a+(Number(scores[s.key])||0),0),pct=total/totalMax*100;
-      const title='FICHE D’EXAMEN',rows=SUBJECTS_PRIMARY.map(s=>'<tr><td>'+esc(s.name)+'</td><td>'+(scores[s.key]??'—')+'</td><td>'+maxFor(s,type)+'</td></tr>').join('');
+      const scores=currentScores(type)[sid]||{},totalMax=subjectsPrimary().reduce((a,s)=>a+maxFor(s,type),0),total=subjectsPrimary().reduce((a,s)=>a+(Number(scores[s.key])||0),0),pct=total/totalMax*100;
+      const title='FICHE D’EXAMEN',rows=subjectsPrimary().map(s=>'<tr><td>'+esc(s.name)+'</td><td>'+(scores[s.key]??'—')+'</td><td>'+maxFor(s,type)+'</td></tr>').join('');
       const html='<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>'+esc(title)+'</title><style>@page{size:A4 portrait;margin:12mm}body{font-family:Arial;color:#26364b}.head{text-align:center;color:#214b78}table{width:100%;border-collapse:collapse}th{background:#214b78;color:#fff}td,th{border:1px solid #c49a2d;padding:10px;text-align:center}</style></head><body><div class="head"><h1>EDEN FAMILY SCHOOL</h1><h2>'+title+'</h2><p>'+esc(studentName(st))+' — '+esc(classOf(st))+'</p></div><table><thead><tr><th>MATIÈRE</th><th>POINTS</th><th>MAXIMUM</th></tr></thead><tbody>'+rows+'<tr><th>TOTAL</th><th>'+total+'</th><th>'+totalMax+'</th></tr></tbody></table><h3>'+pct.toFixed(1)+'% — '+mention(pct)+'</h3><script>window.onload=()=>setTimeout(()=>window.print(),350);<\/script></body></html>';
       const w=window.open('','_blank');if(!w){status(type,'Autorisez les fenêtres d’impression pour continuer.');return;}w.document.open();w.document.write(html);w.document.close();return;
     }
@@ -304,8 +304,8 @@
     const title=type==='tests'?'Bulletins de tests':'Fiches d’examen';
     const w=window.open('','_blank');if(!w){status(type,'Le navigateur a bloqué la fenêtre d’impression. Autorisez les fenêtres d’impression pour continuer.');return;}
     if(type!=='tests'){
-      const scores=currentScores(type),totalMax=SUBJECTS_PRIMARY.reduce((a,s)=>a+maxFor(s,type),0);
-      const pages=list.map(st=>{const sid=studentId(st),row=scores[sid]||{},total=SUBJECTS_PRIMARY.reduce((a,s)=>a+(Number(row[s.key])||0),0),pct=total/totalMax*100;return '<section class="page"><h1>EDEN FAMILY SCHOOL</h1><h2>FICHE D’EXAMEN</h2><p>'+esc(studentName(st))+' — '+esc(classOf(st))+'</p><table><tr><th>Matière</th><th>Points</th><th>Maximum</th></tr>'+SUBJECTS_PRIMARY.map(s=>'<tr><td>'+esc(s.name)+'</td><td>'+(row[s.key]??'—')+'</td><td>'+maxFor(s,type)+'</td></tr>').join('')+'<tr><th>Total</th><th>'+total+'</th><th>'+totalMax+'</th></tr></table><h3>'+pct.toFixed(1)+'% — '+mention(pct)+'</h3></section>';}).join('');
+      const scores=currentScores(type),totalMax=subjectsPrimary().reduce((a,s)=>a+maxFor(s,type),0);
+      const pages=list.map(st=>{const sid=studentId(st),row=scores[sid]||{},total=subjectsPrimary().reduce((a,s)=>a+(Number(row[s.key])||0),0),pct=total/totalMax*100;return '<section class="page"><h1>EDEN FAMILY SCHOOL</h1><h2>FICHE D’EXAMEN</h2><p>'+esc(studentName(st))+' — '+esc(classOf(st))+'</p><table><tr><th>Matière</th><th>Points</th><th>Maximum</th></tr>'+subjectsPrimary().map(s=>'<tr><td>'+esc(s.name)+'</td><td>'+(row[s.key]??'—')+'</td><td>'+maxFor(s,type)+'</td></tr>').join('')+'<tr><th>Total</th><th>'+total+'</th><th>'+totalMax+'</th></tr></table><h3>'+pct.toFixed(1)+'% — '+mention(pct)+'</h3></section>';}).join('');
       w.document.write('<!doctype html><html><head><meta charset="utf-8"><style>@page{size:A4;margin:15mm}body{font-family:Arial;color:#234}.page{page-break-after:always}table{width:100%;border-collapse:collapse}td,th{border:1px solid #c49a2d;padding:10px}</style></head><body>'+pages+'<script>window.onload=()=>setTimeout(()=>window.print(),350);<\/script></body></html>');w.document.close();return;
     }
     const records=await getTestRecordsForClass(currentClass(type),currentTrim(type));
@@ -327,7 +327,7 @@
       await ensureTermMeta(cls,trim);
       const [testsSnap,examSnap]=await Promise.all([db.ref(base+'/tests').once('value'),db.ref(base+'/exam').once('value')]);
       const tests=testsSnap.val()||{},exam=(examSnap.val()||{}).scores?.[studentId]||{};
-      SUBJECTS_PRIMARY.forEach((sub,idx)=>{
+      subjectsPrimary().forEach((sub,idx)=>{
         const values=Object.values(tests).map(t=>t?.scores?.[studentId]?.[sub.key]).filter(v=>v!==undefined&&v!==null&&v!=='').map(Number).filter(Number.isFinite);
         if(values.length){const avg=values.reduce((a,b)=>a+b,0)/values.length;setV('si-t'+trim+'-test-'+idx,Number(avg.toFixed(2)));}
         if(exam[sub.key]!==undefined&&exam[sub.key]!==null)setV('si-t'+trim+'-ex-'+idx,Number(exam[sub.key]));
@@ -348,8 +348,8 @@
 const testPalmaresPath=(c,t,id)=>'primary_test_palmares/'+pathSegment(branchForClass(c)||teacherBranch())+'/'+pathSegment(currentYear())+'/'+pathSegment(c)+'/T'+t+'/'+id;
 async function createTestPalmares(){
  const c=currentClass('tests'),t=currentTrim('tests');if(!c){status('tests','Aucune classe attribuée à cet enseignant.');return;}
- try{await saveAll('tests');const max=SUBJECTS_PRIMARY.reduce((a,s)=>a+maxFor(s,'tests'),0);
- const rows=state.students.filter(s=>norm(classOf(s))===norm(c)).map(s=>{const id=studentId(s),sc=state.testScores[id]||{},total=SUBJECTS_PRIMARY.reduce((a,x)=>a+(Number(sc[x.key])||0),0),filled=SUBJECTS_PRIMARY.some(x=>sc[x.key]!==undefined&&sc[x.key]!==null&&sc[x.key]!=='');return{id,name:studentName(s),class:c,branch:branchForClass(c)||branchOf(s),total,maximum:max,percentage:filled?Number((total/max*100).toFixed(2)):0,scores:sc};}).sort((a,b)=>b.percentage-a.percentage||a.name.localeCompare(b.name,'fr'));
+ try{await saveAll('tests');const max=subjectsPrimary().reduce((a,s)=>a+maxFor(s,'tests'),0);
+ const rows=state.students.filter(s=>norm(classOf(s))===norm(c)).map(s=>{const id=studentId(s),sc=state.testScores[id]||{},total=subjectsPrimary().reduce((a,x)=>a+(Number(sc[x.key])||0),0),filled=subjectsPrimary().some(x=>sc[x.key]!==undefined&&sc[x.key]!==null&&sc[x.key]!=='');return{id,name:studentName(s),class:c,branch:branchForClass(c)||branchOf(s),total,maximum:max,percentage:filled?Number((total/max*100).toFixed(2)):0,scores:sc};}).sort((a,b)=>b.percentage-a.percentage||a.name.localeCompare(b.name,'fr'));
  let rank=0,last=null;rows.forEach((x,i)=>{if(x.percentage!==last)rank=i+1;x.rank=rank;last=x.percentage;});
  await db.ref(testPalmaresPath(c,t,state.testId)).set({type:'TEST_PALMARES',testId:state.testId,testLabel:state.testLabel,class:c,branch:branchForClass(c)||teacherBranch(),academicYear:currentYear(),trimester:t,teacherId:auth.currentUser?.uid||'',teacherName:teacherDisplay(),createdAt:Date.now(),students:rows});
  state.testPalmares=true;renderTable('tests');status('tests','✓ Palmarès du test créé. Les bulletins sont maintenant disponibles.');
