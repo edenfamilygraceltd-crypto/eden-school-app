@@ -467,12 +467,38 @@
         }
       }
     },
+    "primary_upper_tests": {
+      "$branch": {
+        "$year": {
+          "$class": {
+            "$term": {
+              ".read": "auth != null && (((root.child('users').child(auth.uid).child('branch').val() === $branch || root.child('users').child(auth.uid).child('branche').val() === $branch || root.child('teachers').child(auth.uid).child('branch').val() === $branch || root.child('teachers').child(auth.uid).child('branche').val() === $branch) && data.child('_meta').child('teacherId').val() === auth.uid) || (root.child('users').child(auth.uid).child('role').val() === 'director' || root.child('users').child(auth.uid).child('role').val() === 'Director' || root.child('users').child(auth.uid).child('role').val() === 'DIRECTOR' || root.child('users').child(auth.uid).child('role').val() === 'directeur' || root.child('users').child(auth.uid).child('role').val() === 'Directeur' || root.child('users').child(auth.uid).child('role').val() === 'DIRECTEUR' || root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'Admin' || root.child('users').child(auth.uid).child('role').val() === 'IT Admin' || root.child('users').child(auth.uid).child('role').val() === 'itadmin' || root.child('users').child(auth.uid).child('role').val() === 'it_admin' || root.child('users').child(auth.uid).child('role').val() === 'superadmin' || root.child('users').child(auth.uid).child('role').val() === 'Super Admin'))",
+              ".write": "auth != null && (((root.child('users').child(auth.uid).child('branch').val() === $branch || root.child('users').child(auth.uid).child('branche').val() === $branch || root.child('teachers').child(auth.uid).child('branch').val() === $branch || root.child('teachers').child(auth.uid).child('branche').val() === $branch) && (data.child('_meta').child('teacherId').val() === auth.uid || (!data.child('_meta').exists() && newData.child('_meta').child('teacherId').val() === auth.uid))) || (root.child('users').child(auth.uid).child('role').val() === 'director' || root.child('users').child(auth.uid).child('role').val() === 'Director' || root.child('users').child(auth.uid).child('role').val() === 'DIRECTOR' || root.child('users').child(auth.uid).child('role').val() === 'directeur' || root.child('users').child(auth.uid).child('role').val() === 'Directeur' || root.child('users').child(auth.uid).child('role').val() === 'DIRECTEUR' || root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'Admin' || root.child('users').child(auth.uid).child('role').val() === 'IT Admin' || root.child('users').child(auth.uid).child('role').val() === 'itadmin' || root.child('users').child(auth.uid).child('role').val() === 'it_admin' || root.child('users').child(auth.uid).child('role').val() === 'superadmin' || root.child('users').child(auth.uid).child('role').val() === 'Super Admin'))"
+            }
+          }
+        }
+      }
+    },
     "schoolSettings": {
       "activeAcademicYear": {
         ".read": "auth != null"
       }
     },
     "primary_test_palmares": {
+      "$branch": {
+        "$year": {
+          "$class": {
+            "$term": {
+              "$testId": {
+                ".read": "auth != null && ((root.child('users').child(auth.uid).child('branch').val() === $branch || root.child('users').child(auth.uid).child('branche').val() === $branch || root.child('teachers').child(auth.uid).child('branch').val() === $branch || root.child('teachers').child(auth.uid).child('branche').val() === $branch) || (root.child('users').child(auth.uid).child('role').val() === 'director' || root.child('users').child(auth.uid).child('role').val() === 'Director' || root.child('users').child(auth.uid).child('role').val() === 'DIRECTOR' || root.child('users').child(auth.uid).child('role').val() === 'directeur' || root.child('users').child(auth.uid).child('role').val() === 'Directeur' || root.child('users').child(auth.uid).child('role').val() === 'DIRECTEUR' || root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'Admin' || root.child('users').child(auth.uid).child('role').val() === 'IT Admin' || root.child('users').child(auth.uid).child('role').val() === 'itadmin' || root.child('users').child(auth.uid).child('role').val() === 'it_admin' || root.child('users').child(auth.uid).child('role').val() === 'superadmin' || root.child('users').child(auth.uid).child('role').val() === 'Super Admin'))",
+                ".write": "auth != null && (((root.child('users').child(auth.uid).child('branch').val() === $branch || root.child('users').child(auth.uid).child('branche').val() === $branch || root.child('teachers').child(auth.uid).child('branch').val() === $branch || root.child('teachers').child(auth.uid).child('branche').val() === $branch) && (data.child('teacherId').val() === auth.uid || newData.child('teacherId').val() === auth.uid)) || (root.child('users').child(auth.uid).child('role').val() === 'director' || root.child('users').child(auth.uid).child('role').val() === 'Director' || root.child('users').child(auth.uid).child('role').val() === 'DIRECTOR' || root.child('users').child(auth.uid).child('role').val() === 'directeur' || root.child('users').child(auth.uid).child('role').val() === 'Directeur' || root.child('users').child(auth.uid).child('role').val() === 'DIRECTEUR' || root.child('users').child(auth.uid).child('role').val() === 'admin' || root.child('users').child(auth.uid).child('role').val() === 'Admin' || root.child('users').child(auth.uid).child('role').val() === 'IT Admin' || root.child('users').child(auth.uid).child('role').val() === 'itadmin' || root.child('users').child(auth.uid).child('role').val() === 'it_admin' || root.child('users').child(auth.uid).child('role').val() === 'superadmin' || root.child('users').child(auth.uid).child('role').val() === 'Super Admin'))"
+              }
+            }
+          }
+        }
+      }
+    },
+    "primary_upper_test_palmares": {
       "$branch": {
         "$year": {
           "$class": {
