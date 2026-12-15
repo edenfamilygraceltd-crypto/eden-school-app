@@ -18,6 +18,17 @@
   const currentTrim=type=>$((type==='tests'?'pt':'pe')+'-trim')?.value||'1';
   const currentYear=()=>state.academicYear||schoolYear();
   const pagePrefix=type=>type==='tests'?'pt':'pe';
+  function selectExamTrim(trim){
+    const value=String(Math.max(1,Math.min(3,Number(trim)||1)));
+    const select=$('pe-trim');
+    if(select)select.value=value;
+    document.querySelectorAll('[data-exam-trim]').forEach(button=>{
+      const active=button.dataset.examTrim===value;
+      button.classList.toggle('active',active);
+      button.setAttribute('aria-pressed',active?'true':'false');
+    });
+    return loadTypeData('exam');
+  }
   const branchForClass=cls=>teacherBranch()||branchOf(state.students.find(s=>norm(classOf(s))===norm(cls))||{});
   const pathSegment=v=>String(v||'').trim().replace(/[.#$\\/\\[\\]]/g,'_')||'unknown';
   const basePath=(type,cls,trim)=>'primary_tests/'+pathSegment(branchForClass(cls)||teacherBranch())+'/'+pathSegment(currentYear())+'/'+pathSegment(cls)+'/T'+trim;
@@ -369,8 +380,26 @@ function showCreateTestModal(suggested){
     });
   }
   async function loadActiveAcademicYear(){
-    try{const snap=await db.ref('schoolSettings/activeAcademicYear').once('value');const y=String(snap.val()||'').trim();if(/^\d{4}-\d{4}$/.test(y))state.academicYear=y;else state.academicYear=schoolYear();}
-    catch(e){console.warn('Année scolaire active indisponible pour Tests/Examen:',e);state.academicYear=schoolYear();}
+    try{
+      const [termSnap,yearSnap]=await Promise.all([
+        db.ref('settings/termConfig').once('value'),
+        db.ref('schoolSettings/activeAcademicYear').once('value')
+      ]);
+      const config=termSnap.val()||{};
+      const configuredYear=String(config.academicYear||yearSnap.val()||'').trim();
+      if(/^\d{4}-\d{4}$/.test(configuredYear))state.academicYear=configuredYear;
+      else state.academicYear=schoolYear();
+      const configuredTrim=String(config.trimester??config.trimestre??'').trim();
+      if(['1','2','3'].includes(configuredTrim)){
+        const select=$('pe-trim');
+        if(select)select.value=configuredTrim;
+        document.querySelectorAll('[data-exam-trim]').forEach(button=>{
+          const active=button.dataset.examTrim===configuredTrim;
+          button.classList.toggle('active',active);
+          button.setAttribute('aria-pressed',active?'true':'false');
+        });
+      }
+    }catch(e){console.warn('Configuration de trimestre/année indisponible pour Tests/Examen:',e);state.academicYear=schoolYear();}
     ['tests','exam'].forEach(fillTeacherHeader);return state.academicYear;
   }
   function init(){
@@ -383,7 +412,14 @@ function showCreateTestModal(suggested){
       if(page==='myclass'&&typeof window.loadMyClassView==='function')window.loadMyClassView();
       if(page==='tests'||page==='exam'){if(!state.students.length)state.students=getAssignedPrimaryStudents();refreshAssignedStudents();}
     };
-    ['pt-class','pt-trim','pe-class','pe-trim'].forEach(id=>$(id)?.addEventListener('change',()=>loadTypeData(id.startsWith('pt')?'tests':'exam')));
+    ['pt-class','pt-trim','pe-class','pe-trim'].forEach(id=>$(id)?.addEventListener('change',()=>{
+      if(id==='pe-trim')document.querySelectorAll('[data-exam-trim]').forEach(button=>{
+        const active=button.dataset.examTrim===$('pe-trim').value;
+        button.classList.toggle('active',active);
+        button.setAttribute('aria-pressed',active?'true':'false');
+      });
+      loadTypeData(id.startsWith('pt')?'tests':'exam');
+    }));
     $('pt-test-select')?.addEventListener('change',async()=>{state.testId=$('pt-test-select').value;await loadTypeData('tests');});$('palmares-kind')?.addEventListener('change',()=>{const q=$('palmares-kind').value==='tests';$('palmares-test-wrap').style.display=q?'block':'none';$('palmares-standard-controls').style.display=q?'none':'flex';if(q)loadTestPalmares();else loadPalmares();});$('palmares-test-select')?.addEventListener('change',loadTestPalmares);
     const oldLoad=window.loadStudents;
     if(typeof oldLoad==='function')window.loadStudents=async function(){await oldLoad();await refreshAssignedStudents();};
@@ -411,14 +447,35 @@ function showCreateTestModal(suggested){
       return oldPreview();
     };
     window.primaryValidateSchoolBulletinTests=validateSchoolBulletinTests;
+    window.primarySelectExamTrim=selectExamTrim;
     window.primaryCreateTest=createTest;window.primaryCreateTestPalmares=createTestPalmares;window.primaryOpenTestBulletin=openTestBulletin;window.loadTestPalmares=loadTestPalmares;window.primaryRemoveTest=removeTest;window.primarySaveTestScores=()=>saveAll('tests');window.primarySaveExamScores=()=>saveAll('exam');
     window.primaryLoadTests=()=>loadTypeData('tests');window.primaryApplyQuick=quickApply;window.primaryPrintStudent=(type,id)=>type==='tests'?openTestBulletin(id):printStudent(type,id);window.primaryPrintClass=printClass;
     window.primaryEnableScore=input=>{if(!input)return;input.readOnly=false;input.focus();input.select();};
     window.primaryDisableScore=input=>{if(input)input.readOnly=true;};
     window.primaryScoreInput=scheduleScoreSave;
     window.primaryScoreKeydown=(e,input)=>{if(e.key!=='Tab')return;const col=input.dataset.sub,row=input.closest('tr'),target=e.shiftKey?row?.previousElementSibling:row?.nextElementSibling,next=target?.querySelector('input[data-sub="'+col+'"]');if(next){e.preventDefault();next.focus();next.select();}};
+    // Keep the exam trimester and school year synchronized with Comptable > Term Configuration.
+    if(typeof db!=='undefined')db.ref('settings/termConfig').on('value',snap=>{
+      const config=snap.val()||{};
+      const year=String(config.academicYear||'').trim();
+      const trim=String(config.trimester??config.trimestre??'').trim();
+      let changed=false;
+      if(/^\d{4}-\d{4}$/.test(year)&&state.academicYear!==year){state.academicYear=year;changed=true;}
+      if(['1','2','3'].includes(trim)&&$('pe-trim')&&$('pe-trim').value!==trim){
+        $('pe-trim').value=trim;
+        document.querySelectorAll('[data-exam-trim]').forEach(button=>{
+          const active=button.dataset.examTrim===trim;
+          button.classList.toggle('active',active);
+          button.setAttribute('aria-pressed',active?'true':'false');
+        });
+        changed=true;
+      }
+      if(changed){
+        fillTeacherHeader('tests');fillTeacherHeader('exam');
+        Promise.all([loadTypeData('tests'),loadTypeData('exam')]);
+      }
+    });
     // Refresh after Firebase auth/profile and the teacher's assigned-student list are ready.
-    if(typeof db!=='undefined')db.ref('schoolSettings/activeAcademicYear').on('value',snap=>{const y=String(snap.val()||'').trim();if(!/^\d{4}-\d{4}$/.test(y))return;const changed=!!state.academicYear&&state.academicYear!==y;state.academicYear=y;if(changed){fillTeacherHeader('tests');fillTeacherHeader('exam');Promise.all([loadTypeData('tests'),loadTypeData('exam')]);}});
     if(typeof auth!=='undefined'&&auth.onAuthStateChanged)auth.onAuthStateChanged(user=>{if(user)loadActiveAcademicYear().then(async()=>{if(typeof window.loadStudents==='function')await window.loadStudents();else await refreshAssignedStudents();});});
     if(typeof currentTeacher!=='undefined'&&currentTeacher)loadActiveAcademicYear().then(()=>refreshAssignedStudents());
   }

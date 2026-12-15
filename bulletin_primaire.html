@@ -190,6 +190,8 @@ table.notes-table{width:100%;border-collapse:collapse;min-width:700px;font-size:
 .page-nav{display:flex;gap:10px;margin-bottom:20px;}
 .page-tab{padding:10px 20px;border:1.5px solid rgba(200,168,75,.2);border-radius:999px;background:rgba(255,255,255,.03);color:rgba(255,255,255,.5);cursor:pointer;font-size:12px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;transition:all .3s;font-family:'DM Sans',sans-serif;}
 .page-tab.active{border-color:var(--gold);background:rgba(200,168,75,.12);color:var(--gold);}
+.teacher-portal-return{display:inline-flex;align-items:center;gap:8px;margin-left:auto;text-decoration:none;white-space:nowrap;border-color:rgba(200,168,75,.55);color:var(--gold);}
+.teacher-portal-return:hover{background:rgba(200,168,75,.14);color:var(--gold);}
 .empty-state{text-align:center;padding:60px 20px;color:rgba(255,255,255,.3);}
 .empty-state .icon{font-size:3rem;margin-bottom:12px;}
 
@@ -747,6 +749,7 @@ body.bulletin-preview-active .bulletin-preview-toolbar{display:flex;}
     <button class="page-tab" onclick="showPage('exam')"><i class="fa-solid fa-file-pen"></i> Examen</button>
     <button class="page-tab" onclick="showPage('palmares')"><i class="fa-solid fa-ranking-star"></i> Palmarès</button>
     <button class="page-tab" onclick="showPage('myclass')"><i class="fa-solid fa-users"></i> My Class</button>
+    <a class="page-tab teacher-portal-return" href="teacher_clean.html" aria-label="Retour au Teacher Portal"><i class="fa-solid fa-arrow-left"></i> Back to Teacher Portal</a>
   </div>
 
   <!-- FORM PAGE -->
@@ -979,12 +982,21 @@ body.bulletin-preview-active .bulletin-preview-toolbar{display:flex;}
   <section id="primary-exam-page" class="primary-assessment-page" style="display:none;">
     <div class="sec-hd"><div class="sec-hd-left"><h1>Fiche de cotation — Examen</h1><p>Enregistrement des résultats de l'examen trimestriel</p></div></div>
     <div class="pa-panel">
+      <div class="pa-subtitle"><i class="fas fa-calendar-days"></i> Sélectionner le trimestre de l’examen</div>
+      <div class="trim-selector pe-trim-selector" role="group" aria-label="Sélection du trimestre pour l’examen">
+        <button type="button" class="trim-btn active" data-exam-trim="1" onclick="primarySelectExamTrim(1)">1er Trimestre</button>
+        <button type="button" class="trim-btn" data-exam-trim="2" onclick="primarySelectExamTrim(2)">2e Trimestre</button>
+        <button type="button" class="trim-btn" data-exam-trim="3" onclick="primarySelectExamTrim(3)">3e Trimestre</button>
+      </div>
+      <p class="pa-info">Choisissez le trimestre avant de saisir ou de consulter les notes de l’examen.</p>
+    </div>
+    <div class="pa-panel">
       <div class="pa-topgrid">
         <div class="pa-field"><label>Enseignant</label><input id="pe-teacher" readonly></div>
         <div class="pa-field"><label>École</label><input value="Eden Family School" readonly></div>
         <div class="pa-field"><label>Branche</label><input id="pe-branch-display" readonly></div>
         <div class="pa-field"><label>Classe attribuée</label><select id="pe-class"></select></div>
-        <div class="pa-field"><label>Trimestre</label><select id="pe-trim"><option value="1">Trimestre 1</option><option value="2">Trimestre 2</option><option value="3">Trimestre 3</option></select></div>
+        <div class="pa-field" style="display:none;" aria-hidden="true"><label>Trimestre</label><select id="pe-trim"><option value="1">Trimestre 1</option><option value="2">Trimestre 2</option><option value="3">Trimestre 3</option></select></div>
         <div class="pa-field"><label>Année scolaire</label><input id="pe-year" readonly></div>
       </div>
       <div class="pa-toolbar">
