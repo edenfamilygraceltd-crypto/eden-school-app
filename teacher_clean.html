@@ -4826,22 +4826,7 @@
     console.log('🔎 getAccessibleStudents teacherClasses raw:', teacherClasses);
     console.log('🔎 getAccessibleStudents teacherClasses normalized:', teacherClassesNormalized);
 
-    if (!teacherClassesNormalized.length) {
-      console.warn('⚠️ getAccessibleStudents: teacherClasses vide/invalid -> aucun élève accessible');
-      return [];
-    }
-
     let result = students.filter(s => isStudentMatch(s, currentTeacher, teacherClassesNormalized));
-
-    // Fallback for Firebase edge-cases where branch is missing on some student records.
-    if (!result.length) {
-      console.warn('⚠️ getAccessibleStudents: aucun résultat, fallback activé (classe seulement)');
-      result = students.filter(s => {
-        const cls = (s.classes || s.classe || '').toString().trim();
-        return areClassesCompatible(cls, teacherClassesNormalized);
-      });
-      console.log('🔁 Fallback result count:', result.length);
-    }
 
     console.log('🔍 Total students checked:', students.length);
     console.log('✅ Filtered students:', result.length);
@@ -4903,8 +4888,8 @@
     if (!teacherBranch) {
       // Teacher has no branch configured → accept all
       branchMatch = true;
-    } else if (!studentBranchRaw) {
-      // Student has no branch field in Firebase → accept, rely on class filter
+    } else if (!studentBranch) {
+      // No student branch could be inferred; rely on class or explicit assignment.
       branchMatch = true;
     } else {
       branchMatch = studentBranch === teacherBranch;
@@ -4948,9 +4933,11 @@
     if (studentTeacherIds.length > 0 && !teacherIdMatch) reasons.push('teacherId explicite différent');
 
     let finalMatch;
-    // Requirement: only students whose class is included in teacherClasses.
-    // If a student is explicitly assigned to another teacher, reject.
-    finalMatch = teacherHasClasses && classMatch && branchMatch && (teacherIdMatch || studentTeacherIds.length === 0);
+    // Explicit Secretary assignments are authoritative; otherwise use class assignment.
+    finalMatch = branchMatch && (
+      teacherIdMatch ||
+      (teacherHasClasses && classMatch && studentTeacherIds.length === 0)
+    );
 
     console.log('👨‍🏫 Student match debug:', {
       studentName: student.name || `${student.firstName || ''} ${student.lastName || ''}`.trim() || '—',
