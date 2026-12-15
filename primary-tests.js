@@ -10,7 +10,7 @@
   const branchOf=s=>String(s.branch||s.branche||s.schoolBranch||s.branchName||'').trim();
   const studentId=s=>String(s._id||s.id||s.studentId||'');
   const studentName=s=>([s.firstName||s.prenom,s.lastName||s.nom].filter(Boolean).join(' ').trim()||s.name||s.fullName||'Élève');
-  const isPrimary=s=>/^P[1-5]/i.test(classOf(s).replace(/[\\s_-]/g,''))||/primaire|primary/i.test(String(s.section||s.level||s.levelName||s.branchSection||''));
+  const isPrimary=s=>/^P[1-6]/i.test(classOf(s).replace(/[\\s_-]/g,''))||/primaire|primary/i.test(String(s.section||s.level||s.levelName||s.branchSection||''));
   const schoolYear=()=>typeof getSchoolYear==='function'?getSchoolYear().replace(/[–—]/g,'-'):(()=>{const d=new Date(),y=d.getFullYear(),a=d.getMonth()>=8?y:y-1;return a+'-'+(a+1)})();
   const teacherBranch=()=>String(currentTeacher?.branch||currentTeacher?.branche||currentTeacher?.branchName||currentTeacher?.schoolBranch||'').trim();
   const teacherDisplay=()=>String(currentTeacher?.name||currentTeacher?.displayName||[currentTeacher?.firstName,currentTeacher?.lastName].filter(Boolean).join(' ')||'Enseignant');
@@ -49,14 +49,10 @@
   /* The main teacher portal already loads /students by teacherId and then filters
      branch, section and assigned classes. Never query the full student collection here. */
   function getAssignedPrimaryStudents(){
-    const all=Array.isArray(allStudents)?allStudents:[];
-    const visible=Array.isArray(filteredStudents)?filteredStudents:[];
-    // Both arrays originate from the teacher portal's assigned-student loading.
-    // Merge them so a secondary UI filter cannot accidentally hide every class.
-    const merged=new Map();
-    [...all,...visible].forEach(s=>{const id=studentId(s);if(id)merged.set(id,{...(merged.get(id)||{}),...s});});
+    // Use the authorized roster from bulletin_primaire; never merge raw allStudents.
+    const roster=Array.isArray(filteredStudents)?filteredStudents:[];
     const branch=norm(teacherBranch());
-    return [...merged.values()].filter(s=>{
+    return roster.filter(s=>{
       if(!studentId(s)||!classOf(s)||!isPrimary(s))return false;
       const studentBranch=norm(branchOf(s));
       return !branch||!studentBranch||studentBranch===branch;

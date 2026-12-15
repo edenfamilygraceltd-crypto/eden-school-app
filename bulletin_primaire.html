@@ -759,7 +759,7 @@ body.bulletin-preview-active .bulletin-preview-toolbar{display:flex;}
     <!-- STEP 1 -->
     <div class="step-panel" id="panel-1">
       <div class="card">
-        <div class="card-title">Mes élèves Primaires</div>
+        <div class="card-title">Mes &eacute;l&egrave;ves Primaires</div>
         <p style="color:rgba(255,255,255,.5);font-size:12px;margin-bottom:16px;">Cliquez sur un élève pour le sélectionner et générer son bulletin</p>
         
         <!-- Search and Filters -->
@@ -1151,7 +1151,7 @@ let SUBJECTS_EXAM=LOWER_LEVEL_SUBJECTS.slice(0,6).map(s=>s.name);
 let TRIM_MAX_GRAND=SUBJECTS.reduce((sum,s)=>sum+s.testMax+s.exMax,0);
 let ANNUAL_MAX_GRAND=TRIM_MAX_GRAND*3;
 function isUpperLevelTeacher(teacher=currentTeacher){const type=String(teacher?.bulletinType||teacher?.reportCardType||'').toLowerCase().replace(/[\s-]+/g,'_');return type==='upper'||type==='upper_level';}
-function applyTeacherBulletinType(teacher=currentTeacher){const upper=isUpperLevelTeacher(teacher);SUBJECTS=(upper?UPPER_LEVEL_SUBJECTS:LOWER_LEVEL_SUBJECTS).map(s=>({...s}));SUBJECTS_EXAM=upper?UPPER_LEVEL_SUBJECTS.slice(0,6).map(s=>s.name):LOWER_LEVEL_SUBJECTS.slice(0,6).map(s=>s.name);TRIM_MAX_GRAND=SUBJECTS.reduce((sum,s)=>sum+s.testMax+s.exMax,0);ANNUAL_MAX_GRAND=TRIM_MAX_GRAND*3;return upper;}
+function applyTeacherBulletinType(teacher=currentTeacher){const upper=isUpperLevelTeacher(teacher);SUBJECTS=(upper?UPPER_LEVEL_SUBJECTS:LOWER_LEVEL_SUBJECTS).map(s=>({...s}));SUBJECTS_EXAM=(upper?UPPER_LEVEL_SUBJECTS:LOWER_LEVEL_SUBJECTS).map(s=>s.name);TRIM_MAX_GRAND=SUBJECTS.reduce((sum,s)=>sum+s.testMax+s.exMax,0);ANNUAL_MAX_GRAND=TRIM_MAX_GRAND*3;return upper;}
 
 // ===== STATE =====
 let currentStep=1,currentTrim=null,currentTeacher=null;
@@ -1271,7 +1271,9 @@ function showAnnualBulletin() {
 
     // Traiter chaque élève de la classe
     Object.keys(classData).forEach(studentId => {
-      const studentBulletin = classData[studentId];
+      const studentBulletin = classData[studentId] || {};
+      const hasTrimScores = trim => Array.isArray(studentBulletin.scores) && studentBulletin.scores.some(row => {const part=row?.['t'+trim];return part&&(Number(part.test||0)>0||Number(part.ex||0)>0);});
+      if (![1,2,3].every(trim => studentBulletin['trim'+trim+'Completed']===true || hasTrimScores(trim))) return;
       const t1 = roundDecimal(studentBulletin.trim1Total || 0);
       const t2 = roundDecimal(studentBulletin.trim2Total || 0);
       const t3 = roundDecimal(studentBulletin.trim3Total || 0);
@@ -1288,22 +1290,22 @@ function showAnnualBulletin() {
         place: studentBulletin.annualPlace || studentBulletin.place || null,
         trimestre1: {
           total: t1,
-          percentage: studentBulletin.trim1Pct || formatDecimal((t1 || 0) / 1000 * 100),
+          percentage: studentBulletin.trim1Pct || formatDecimal((t1 || 0) / TRIM_MAX_GRAND * 100),
           place: studentBulletin.trim1Place || '—'
         },
         trimestre2: {
           total: t2,
-          percentage: studentBulletin.trim2Pct || formatDecimal((t2 || 0) / 1000 * 100),
+          percentage: studentBulletin.trim2Pct || formatDecimal((t2 || 0) / TRIM_MAX_GRAND * 100),
           place: studentBulletin.trim2Place || '—'
         },
         trimestre3: {
           total: t3,
-          percentage: studentBulletin.trim3Pct || formatDecimal((t3 || 0) / 1000 * 100),
+          percentage: studentBulletin.trim3Pct || formatDecimal((t3 || 0) / TRIM_MAX_GRAND * 100),
           place: studentBulletin.trim3Place || '—'
         },
         annuel: {
           total: totalAnnual,
-          percentage: studentBulletin.annualPct || studentBulletin.annualPctFinal || formatDecimal(totalAnnual / 3000 * 100),
+          percentage: studentBulletin.annualPct || studentBulletin.annualPctFinal || formatDecimal(totalAnnual / ANNUAL_MAX_GRAND * 100),
           place: studentBulletin.annualPlace || studentBulletin.place || '—',
           average: averageAnnual
         },
@@ -1328,7 +1330,7 @@ function showAnnualBulletin() {
     const selectedAnnualData = annualStudents.find(s => s.studentId === selectedStudent._id);
 
     if (!selectedAnnualData) {
-      toast('Bulletin annuel non trouvé pour cet élève', 'error');
+      toast('Bulletin annuel indisponible : les trois trimestres doivent être terminés pour cet élève.', 'warning');
       return;
     }
 
@@ -1623,15 +1625,13 @@ function exportMyClassPDF(){
 
 // ===== PROFILE =====
 async function loadUserProfile(uid,email){
-  let snap=null;
-  if(uid)snap=await db.ref(`teachers/${uid}`).once('value');
-  if((!snap||!snap.exists())&&email)snap=await db.ref('teachers').orderByChild('email').equalTo(email).once('value');
-  if(snap&&snap.exists()){
-    if(uid&&snap.key===uid)return{id:uid,uid,...snap.val()};
-    let t=null;snap.forEach(c=>{t={id:c.key,uid:uid||c.key,...c.val()};});if(t)return t;
-  }
-  if(uid){const us=await db.ref(`users/${uid}`).once('value');if(us.exists())return{id:uid,uid,...us.val()};}
-  return null;
+  const userSnap=uid?await db.ref('users/'+uid).once('value'):null;
+  const teacherSnap=uid?await db.ref('teachers/'+uid).once('value'):null;
+  const userData=userSnap&&userSnap.exists()?userSnap.val()||{}:{};
+  let teacherData=teacherSnap&&teacherSnap.exists()?teacherSnap.val()||{}:{};
+  if(!Object.keys(teacherData).length&&email){const byEmail=await db.ref('teachers').orderByChild('email').equalTo(email).once('value');if(byEmail.exists())byEmail.forEach(child=>{teacherData={...child.val(),id:child.key};});}
+  if(!Object.keys(userData).length&&!Object.keys(teacherData).length)return null;
+  return {...teacherData,...userData,id:userData.id||teacherData.id||uid,uid};
 }
 
 // ===== GET ACCESSIBLE STUDENTS - Same logic as teacher_clean.html =====
@@ -1693,10 +1693,13 @@ async function getAccessibleStudents(students) {
 
 // Align bulletin student visibility with Teacher Clean assignment rules.
 function primaryNormalizeTeacherClass(value){return String(value||'').trim().toUpperCase().replace(/[\s-]+/g,'_').replace(/[^A-Z0-9_]/g,'').replace(/__+/g,'_').replace(/^_+|_+$/g,'');}
-function primaryClassBase(value){return primaryNormalizeTeacherClass(value).replace(/_(KA|GI|KI|KACYIRU|GISOZI|KIMISAGARA)$/,'');}
-function primaryClassesCompatible(studentClass,teacherClasses){const sc=primaryClassBase(studentClass);return !!sc&&(teacherClasses||[]).some(value=>{const tc=primaryClassBase(value);return !!tc&&(tc===sc||tc.startsWith(sc)||sc.startsWith(tc));});}
-function primaryBranchMatch(student,teacher){const norm=value=>{const v=String(value||'').toLowerCase().replace(/[\s-]+/g,'_');if(v.includes('kacyiru'))return 'kacyiru';if(v.includes('gisozi'))return 'gisozi';if(v.includes('kimisagara'))return 'kimisagara';return v;};const sb=norm(student.branch||student.branche||student.schoolBranch||student.branchName||student.location||'');const tb=norm(teacher.branch||teacher.branche||teacher.schoolBranch||teacher.branchName||'');return !tb||!sb||sb===tb;}
-function primaryStudentAssignedToTeacher(student,teacher,uid){const teacherIds=[uid,teacher.uid,teacher.id,teacher.email,teacher.name,((teacher.firstName||'')+' '+(teacher.lastName||'')).trim()].map(v=>String(v||'').trim().toLowerCase()).filter(Boolean);const assignedIds=[student.teacherId,student.teacher,student.assignedTeacher,student.assignedTeacherId,student.teacherUid,student.teacherUID].map(v=>String(v||'').trim().toLowerCase()).filter(Boolean);return !assignedIds.length||assignedIds.some(id=>teacherIds.includes(id));}
+function primaryClassValues(value){if(Array.isArray(value))return value.flatMap(primaryClassValues);if(value&&typeof value==='object'){if(value.name||value.label||value.class||value.classe)return primaryClassValues(value.name||value.label||value.class||value.classe);return Object.keys(value).filter(k=>value[k]===true||value[k]===1||value[k]==='true');}return String(value||'').split(',').map(v=>v.trim()).filter(Boolean);}
+function primaryTeacherClasses(t){return ['classes','assignedClasses','classAssignments','class','classe'].flatMap(k=>primaryClassValues(t?.[k])).map(primaryNormalizeTeacherClass).filter(Boolean);}
+function primaryStudentClasses(s){return ['classes','classe','class','className','class_name','classroom','assignedClass','classAssigned','studentClass'].flatMap(k=>primaryClassValues(s?.[k])).map(primaryNormalizeTeacherClass).filter(Boolean);}
+function primaryClassBase(v){return primaryNormalizeTeacherClass(v).replace(/_(KA|GI|KI|KACYIRU|GISOZI|KIMISAGARA)$/,'');}
+function primaryClassesCompatible(studentClass,teacherClasses){return primaryStudentClasses({class:studentClass}).some(sc=>(teacherClasses||[]).some(v=>{const tc=primaryClassBase(v),base=primaryClassBase(sc);return !!tc&&!!base&&(tc===base||tc.startsWith(base)||base.startsWith(tc));}));}
+function primaryBranchMatch(student,teacher){const norm=v=>{const x=String(v||'').toLowerCase().replace(/[\s-]+/g,'_');if(x.includes('kacyiru')||x==='ka')return 'kacyiru';if(x.includes('gisozi')||x==='gi')return 'gisozi';if(x.includes('kimisagara')||x==='ki')return 'kimisagara';return x;};const cls=primaryStudentClasses(student)[0]||'',suffix=(cls.match(/_(KA|GI|KI|KACYIRU|GISOZI|KIMISAGARA)$/)||[])[1]||'';const sb=norm(student.branch||student.branche||student.schoolBranch||student.branchName||student.location||suffix),tb=norm(teacher.branch||teacher.branche||teacher.schoolBranch||teacher.branchName||'');return !tb||!sb||sb===tb;}
+function primaryStudentAssignedToTeacher(student,teacher,uid){const tids=[uid,teacher.uid,teacher.id,teacher.email,teacher.name,((teacher.firstName||'')+' '+(teacher.lastName||'')).trim()].map(v=>String(v||'').trim().toLowerCase()).filter(Boolean),aids=[student.teacherId,student.teacher,student.assignedTeacher,student.assignedTeacherId,student.teacherUid,student.teacherUID].map(v=>String(v||'').trim().toLowerCase()).filter(Boolean);return !aids.length||aids.some(id=>tids.includes(id));}
 
 // ===== STUDENTS =====
 async function loadStudents(){
@@ -1710,6 +1713,7 @@ async function loadStudents(){
     // Charger le profil enseignant puis appliquer les mêmes règles d'accès que teacher_clean.html.
     const teacher = await loadUserProfile(uid, auth.currentUser?.email) || {};
     currentTeacher = { ...teacher, uid };
+    applyTeacherBulletinType(currentTeacher);
 
     // My Class dans teacher_clean.html charge les élèves puis filtre par branche et classes assignées.
     const teacherSnapshot = await db.ref('students').once('value');
@@ -1723,19 +1727,19 @@ async function loadStudents(){
       });
     }
 
-    let teacherClasses = teacher.classes || teacher.classe || teacher.class || [];
-    if (!Array.isArray(teacherClasses)) teacherClasses = String(teacherClasses || '').split(',').map(c=>c.trim()).filter(Boolean);
-    else teacherClasses = teacherClasses.map(c=>String(c||'').trim()).filter(Boolean);
+    const teacherClasses = primaryTeacherClasses(teacher);
 
     console.log("Teacher:", teacher);
     console.log("Raw teacher students:", teacherStudents.length);
     console.log("Teacher assigned classes:", teacherClasses);
 
     // Same class, branch and explicit teacher-assignment checks as Teacher Clean.
-    filteredStudents = teacherStudents.filter(student => {
-      const studentClass = student.class || student.classes || student.classe || student.className || student.class_name || student.classroom || student.assignedClass || student.classAssigned || '';
-      return teacherClasses.length > 0 && primaryClassesCompatible(studentClass, teacherClasses) && primaryBranchMatch(student, teacher) && primaryStudentAssignedToTeacher(student, currentTeacher, uid);
-    });
+    filteredStudents = teacherStudents.filter(student =>
+      teacherClasses.length > 0 &&
+      primaryStudentClasses(student).some(studentClass => primaryClassesCompatible(studentClass, teacherClasses)) &&
+      primaryBranchMatch(student, currentTeacher) &&
+      primaryStudentAssignedToTeacher(student, currentTeacher, uid)
+    );
 
     console.log("Filtered students (same rules as Teacher Clean):", filteredStudents.length, filteredStudents);
 
@@ -2355,9 +2359,14 @@ async function saveBulletin(){
   const trim2Total = roundDecimal(mergedRows.reduce((sum,r)=>sum+(r.t2.total||0),0));
   const trim3Total = roundDecimal(mergedRows.reduce((sum,r)=>sum+(r.t3.total||0),0));
 
-  const annualTotal = roundDecimal(trim1Total + trim2Total + trim3Total);
-  const averageScore = roundDecimal(annualTotal / 3);
-  const annualPct = averageScore ? formatDecimal(averageScore / TRIM_MAX_GRAND * 100) : '0.0';
+  const hasTrimScores = (record, trim) => Array.isArray(record?.scores) && record.scores.some(row => {const part=row?.['t'+trim];return part&&(Number(part.test||0)>0||Number(part.ex||0)>0);});
+  const trim1Completed = currentTrim===1 || existing.trim1Completed===true || hasTrimScores(existing,1);
+  const trim2Completed = currentTrim===2 || existing.trim2Completed===true || hasTrimScores(existing,2);
+  const trim3Completed = currentTrim===3 || existing.trim3Completed===true || hasTrimScores(existing,3);
+  const annualAvailable = trim1Completed && trim2Completed && trim3Completed;
+  const annualTotal = annualAvailable ? roundDecimal(trim1Total+trim2Total+trim3Total) : null;
+  const averageScore = annualAvailable ? roundDecimal(annualTotal/3) : null;
+  const annualPct = annualAvailable ? formatDecimal(annualTotal/ANNUAL_MAX_GRAND*100) : null;
   const currentTrimTotal = currentTrim===1 ? trim1Total : currentTrim===2 ? trim2Total : trim3Total;
   const currentTrimPct = formatDecimal((currentTrimTotal / TRIM_MAX_GRAND) * 100);
 
@@ -2389,12 +2398,17 @@ async function saveBulletin(){
     directorDate: document.getElementById('director-bulletin-date')?.value || '',
     directorName: document.getElementById('director-bulletin-name')?.value.trim() || '',
     bulletinDate: document.getElementById('bul-date').value || new Date().toISOString().split('T')[0],
+    annualAvailable,
     annualTotal,
+    annualAverage: averageScore,
     annualPct,
     maxGrand: ANNUAL_MAX_GRAND,
     trim1Total,
     trim2Total,
     trim3Total,
+    trim1Completed,
+    trim2Completed,
+    trim3Completed,
     // Save current trimester percentage only, preserve existing other trimester percentages
     trim1Pct: currentTrim === 1 ? currentTrimPct : (existing.trim1Pct || null),
     trim2Pct: currentTrim === 2 ? currentTrimPct : (existing.trim2Pct || null),
@@ -2472,24 +2486,28 @@ async function saveAnnualBulletins(selectedStudentId) {
 
     // Calculer et préparer les mises à jour pour chaque élève
     Object.keys(classData).forEach(studentId => {
-      const b = classData[studentId];
+      const b = classData[studentId] || {};
+      const hasTrimScores = trim => Array.isArray(b.scores) && b.scores.some(row => {const part=row?.['t'+trim];return part&&(Number(part.test||0)>0||Number(part.ex||0)>0);});
+      if (![1,2,3].every(trim => b['trim'+trim+'Completed']===true || hasTrimScores(trim))) return;
       const t1 = b.trim1Total || 0;
       const t2 = b.trim2Total || 0;
       const t3 = b.trim3Total || 0;
       const annualTotal = t1 + t2 + t3;
       const annualAverage = annualTotal / 3;
-      const annualPct = formatDecimal(annualAverage / TRIM_MAX_GRAND * 100);
+      const annualPct = formatDecimal(annualTotal / ANNUAL_MAX_GRAND * 100);
       const path = `${refPath}/${studentId}`;
 
       updates[`${path}/trim1Total`] = t1;
       updates[`${path}/trim2Total`] = t2;
       updates[`${path}/trim3Total`] = t3;
-      updates[`${path}/trim1Pct`] = b.trim1Pct || formatDecimal(t1 / 1000 * 100);
-      updates[`${path}/trim2Pct`] = b.trim2Pct || formatDecimal(t2 / 1000 * 100);
-      updates[`${path}/trim3Pct`] = b.trim3Pct || formatDecimal(t3 / 1000 * 100);
+      updates[`${path}/trim1Pct`] = b.trim1Pct || formatDecimal(t1 / TRIM_MAX_GRAND * 100);
+      updates[`${path}/trim2Pct`] = b.trim2Pct || formatDecimal(t2 / TRIM_MAX_GRAND * 100);
+      updates[`${path}/trim3Pct`] = b.trim3Pct || formatDecimal(t3 / TRIM_MAX_GRAND * 100);
       updates[`${path}/trim1Place`] = b.trim1Place || null;
       updates[`${path}/trim2Place`] = b.trim2Place || null;
       updates[`${path}/trim3Place`] = b.trim3Place || null;
+      updates[`${path}/annualAvailable`] = true;
+      updates[`${path}/annualMax`] = ANNUAL_MAX_GRAND;
       updates[`${path}/annualTotal`] = annualTotal;
       updates[`${path}/annualAverage`] = annualAverage;
       updates[`${path}/annualPct`] = annualPct;
@@ -2589,9 +2607,9 @@ function buildBulletinHtml(b) {
   if(isUpperLevelTeacher()) return buildUpperLevelBulletinHtml(b);
   const d = b.data;
   const maxGrand = d.maxGrand || (currentTrim ? TRIM_MAX_GRAND : ANNUAL_MAX_GRAND);
-  const trim1Pct = b.trim1Pct || (d.tri[0] ? formatDecimal(d.tri[0] / 1000 * 100) : '');
-  const trim2Pct = b.trim2Pct || (d.tri[1] ? formatDecimal(d.tri[1] / 1000 * 100) : '');
-  const trim3Pct = b.trim3Pct || (d.tri[2] ? formatDecimal(d.tri[2] / 1000 * 100) : '');
+  const trim1Pct = b.trim1Pct || (d.tri[0] ? formatDecimal(d.tri[0] / TRIM_MAX_GRAND * 100) : '');
+  const trim2Pct = b.trim2Pct || (d.tri[1] ? formatDecimal(d.tri[1] / TRIM_MAX_GRAND * 100) : '');
+  const trim3Pct = b.trim3Pct || (d.tri[2] ? formatDecimal(d.tri[2] / TRIM_MAX_GRAND * 100) : '');
   const annualPlace = b.annualPlace || b.place || '';
 
   // Icônes pédagogiques pour la colonne Matières, comme sur le modèle visuel fourni.
@@ -3545,18 +3563,18 @@ async function loadPalmares(){
 
     if (selectedTrim === '1') {
       displayTotal = trim1Total;
-      computedPct = trim1Total ? formatDecimal(trim1Total / 1000 * 100) : '0.0';
+      computedPct = trim1Total ? formatDecimal(trim1Total / TRIM_MAX_GRAND * 100) : '0.0';
     } else if (selectedTrim === '2') {
       displayTotal = trim2Total;
-      computedPct = trim2Total ? formatDecimal(trim2Total / 1000 * 100) : '0.0';
+      computedPct = trim2Total ? formatDecimal(trim2Total / TRIM_MAX_GRAND * 100) : '0.0';
     } else if (selectedTrim === '3') {
       displayTotal = trim3Total;
-      computedPct = trim3Total ? formatDecimal(trim3Total / 1000 * 100) : '0.0';
+      computedPct = trim3Total ? formatDecimal(trim3Total / TRIM_MAX_GRAND * 100) : '0.0';
     } else {
       const annualAvg = (trim1Total + trim2Total + trim3Total) / 3;
       displayTotal = annualAvg;
       computedPct = annualAvg > 0
-        ? formatDecimal(annualAvg / 1000 * 100)
+        ? formatDecimal(annualAvg / TRIM_MAX_GRAND * 100)
         : (Number(b.annualPct) > 0
             ? formatDecimal(Number(b.annualPct))
             : (Number(b.annualPercentage) > 0
@@ -3880,7 +3898,7 @@ async function viewBulletin(studentId){
       rows: b.scores || [], 
       tri: [trim1Total, trim2Total, trim3Total],
       totalAnnual: annualTotal || 0, 
-      annualPct: b.annualPct || formatDecimal(annualTotal / 3 / 1000 * 100) || '0.0',
+      annualPct: b.annualPct || formatDecimal(annualTotal / 3 / TRIM_MAX_GRAND * 100) || '0.0',
       maxGrand: b.maxGrand || 3000
     };
 
@@ -3977,7 +3995,7 @@ async function generateAnnual(studentId, className) {
     trim3Total: t3,
     totalAnnual,
     averageAnnual,
-    annualPct: averageAnnual ? formatDecimal(averageAnnual / 1000 * 100) : '0.0',
+    annualPct: averageAnnual ? formatDecimal(averageAnnual / TRIM_MAX_GRAND * 100) : '0.0',
     max: 3000,
     generatedAt: new Date().toISOString(),
     sourceBulletin: primaryBulletinPath(className,studentId,selectedStudent)
