@@ -1691,6 +1691,13 @@ async function getAccessibleStudents(students) {
   return matchedStudents;
 }
 
+// Align bulletin student visibility with Teacher Clean assignment rules.
+function primaryNormalizeTeacherClass(value){return String(value||'').trim().toUpperCase().replace(/[\s-]+/g,'_').replace(/[^A-Z0-9_]/g,'').replace(/__+/g,'_').replace(/^_+|_+$/g,'');}
+function primaryClassBase(value){return primaryNormalizeTeacherClass(value).replace(/_(KA|GI|KI|KACYIRU|GISOZI|KIMISAGARA)$/,'');}
+function primaryClassesCompatible(studentClass,teacherClasses){const sc=primaryClassBase(studentClass);return !!sc&&(teacherClasses||[]).some(value=>{const tc=primaryClassBase(value);return !!tc&&(tc===sc||tc.startsWith(sc)||sc.startsWith(tc));});}
+function primaryBranchMatch(student,teacher){const norm=value=>{const v=String(value||'').toLowerCase().replace(/[\s-]+/g,'_');if(v.includes('kacyiru'))return 'kacyiru';if(v.includes('gisozi'))return 'gisozi';if(v.includes('kimisagara'))return 'kimisagara';return v;};const sb=norm(student.branch||student.branche||student.schoolBranch||student.branchName||student.location||'');const tb=norm(teacher.branch||teacher.branche||teacher.schoolBranch||teacher.branchName||'');return !tb||!sb||sb===tb;}
+function primaryStudentAssignedToTeacher(student,teacher,uid){const teacherIds=[uid,teacher.uid,teacher.id,teacher.email,teacher.name,((teacher.firstName||'')+' '+(teacher.lastName||'')).trim()].map(v=>String(v||'').trim().toLowerCase()).filter(Boolean);const assignedIds=[student.teacherId,student.teacher,student.assignedTeacher,student.assignedTeacherId,student.teacherUid,student.teacherUID].map(v=>String(v||'').trim().toLowerCase()).filter(Boolean);return !assignedIds.length||assignedIds.some(id=>teacherIds.includes(id));}
+
 // ===== STUDENTS =====
 async function loadStudents(){
   const uid = auth.currentUser?.uid;
@@ -1716,73 +1723,21 @@ async function loadStudents(){
       });
     }
 
-    const teacherBranch = (teacher.branch || teacher.branche || teacher.schoolBranch || teacher.branchName || "").toString().toLowerCase().trim();
-    let teacherClasses = teacher.classes || teacher.classe || teacher.class || null;
-
-    if (Array.isArray(teacherClasses)) {
-      teacherClasses = teacherClasses.map(c => c.toString().toLowerCase().trim()).filter(Boolean);
-    } else if (teacherClasses) {
-      teacherClasses = teacherClasses.toString().split(',').map(c => c.toString().toLowerCase().trim()).filter(Boolean);
-    } else {
-      teacherClasses = [];
-    }
-
-    const teacherSection = (teacher.section || teacher.sectionName || teacher.branchSection || "primaire").toString().toLowerCase().trim();
+    let teacherClasses = teacher.classes || teacher.classe || teacher.class || [];
+    if (!Array.isArray(teacherClasses)) teacherClasses = String(teacherClasses || '').split(',').map(c=>c.trim()).filter(Boolean);
+    else teacherClasses = teacherClasses.map(c=>String(c||'').trim()).filter(Boolean);
 
     console.log("Teacher:", teacher);
     console.log("Raw teacher students:", teacherStudents.length);
+    console.log("Teacher assigned classes:", teacherClasses);
 
-    const normalizeSection = (val) => {
-      if (!val) return "";
-      val = val.toString().toLowerCase().trim();
-      if (val.includes("primaire")) return "primaire";
-      if (val.includes("maternelle")) return "maternelle";
-      return val;
-    };
-
-    // 🔥 SECONDARY FILTERING: Branch + Section + Classes
+    // Same class, branch and explicit teacher-assignment checks as Teacher Clean.
     filteredStudents = teacherStudents.filter(student => {
-      console.log("Filtering student:", student);
-
-      const studentBranch = (student.branch || student.branche || student.schoolBranch || student.branchName || "").toString().toLowerCase().trim();
-      const studentClass = (student.classes || student.classe || student.class || "").toString().toLowerCase().trim();
-      const studentSection = normalizeSection(student.section || student.level || student.levelName || "");
-
-      // Branch match
-      if (studentBranch !== teacherBranch) {
-        console.log(`Branch mismatch: ${studentBranch} !== ${teacherBranch}`);
-        return false;
-      }
-
-      // Section match (cms compatible)
-      if (studentSection) {
-        if (studentSection !== teacherSection) {
-          console.log("Section mismatch:", studentSection, "!=", teacherSection);
-          return false;
-        }
-      }
-
-      // Classes match
-      let matchClass = false;
-      if (!teacherClasses || teacherClasses.length === 0) {
-        matchClass = true;
-      } else if (Array.isArray(teacherClasses)) {
-        matchClass = teacherClasses.includes(studentClass);
-        console.log(`Array classes check: ${teacherClasses} includes ${studentClass} = ${matchClass}`);
-      } else {
-        matchClass = teacherClasses.toString().trim() === studentClass;
-        console.log(`String classes check: ${teacherClasses} === ${studentClass} = ${matchClass}`);
-      }
-
-      if (!matchClass) {
-        console.log(`Class mismatch for student ${student.name || 'unnamed'}`);
-        return false;
-      }
-
-      return true;
+      const studentClass = student.class || student.classes || student.classe || student.className || student.class_name || student.classroom || student.assignedClass || student.classAssigned || '';
+      return teacherClasses.length > 0 && primaryClassesCompatible(studentClass, teacherClasses) && primaryBranchMatch(student, teacher) && primaryStudentAssignedToTeacher(student, currentTeacher, uid);
     });
 
-    console.log("Filtered students:", filteredStudents);
+    console.log("Filtered students (same rules as Teacher Clean):", filteredStudents.length, filteredStudents);
 
     // Sort by class then by student name
     filteredStudents.sort((a, b) => {
