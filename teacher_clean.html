@@ -10070,6 +10070,11 @@
 
         const studentSnapshot = await db.ref('students/' + studentId).once('value');
         const student = studentSnapshot.exists() ? { id: studentId, ...studentSnapshot.val() } : studentFallback;
+        const cotationBulletins = await mergeCotationScoresIntoBulletins(
+          bundle.representative,
+          student,
+          bundle.allStudentBulletins
+        );
 
         const printArea = document.getElementById('printArea');
         if (!printArea) {
@@ -10079,7 +10084,7 @@
 
         if (!isReusePreview) {
           if (type === 'academic') {
-            printArea.innerHTML = generateA4BulletinHTML(bundle.representative, student, bundle.allStudentBulletins);
+            printArea.innerHTML = generateA4BulletinHTML(bundle.representative, student, cotationBulletins);
           } else {
             await loadBulletinConduite(bundle.representative, student);
           }
@@ -10533,10 +10538,18 @@
 
         try {
           const fullBulletin = { ...bulletin };
-          const allStudentBulletins = fullBulletin._allStudentBulletins || {};
+          const allStudentBulletins = await mergeCotationScoresIntoBulletins(
+            fullBulletin,
+            student,
+            fullBulletin._allStudentBulletins || {}
+          );
+          fullBulletin._allStudentBulletins = allStudentBulletins;
           console.log('✅ Loaded full bulletin with skills:', fullBulletin.skills ? Object.keys(fullBulletin.skills).length + ' subjects' : 'No skills');
 
           fullBulletin.skills = convertSkillPointsToGrades(fullBulletin.skills);
+          Object.values(allStudentBulletins).forEach(termBulletin => {
+            if (termBulletin) termBulletin.skills = convertSkillPointsToGrades(termBulletin.skills);
+          });
 
           const studentName = (fullBulletin.studentName || student.name || 'eleve_inconnu').trim();
 
@@ -10934,6 +10947,8 @@
     } catch (error) {
       console.warn(`⚠️ Could not load student bulletins:`, error);
     }
+
+    Object.assign(allStudentBulletins, await mergeCotationScoresIntoBulletins(bulletin, student, allStudentBulletins));
 
     // Academic data - subjects
     if (elements.bulSubjectsBody) {
@@ -15427,6 +15442,45 @@ async function getStudentCotationScores(student, trimester) {
   }
   return out;
 }
+async function mergeCotationScoresIntoBulletins(bulletin, student, bulletins = {}) {
+  if (!bulletin || !student) return bulletins;
+
+  const merged = { ...bulletins };
+  const rawTrimester = String(
+    bulletin._virtualTrimester || bulletin.trimester || bulletin.trimestre || bulletin._resolvedTrimester || "1"
+  ).toUpperCase();
+  const storedTrimesters = Object.keys(merged).filter(tri => ["1", "2", "3"].includes(String(tri)));
+  const trimesters = rawTrimester === "BN"
+    ? ["1", "2", "3"]
+    : rawTrimester === "ALL" || /^\d\+\d(\+\d)?$/.test(rawTrimester)
+      ? (storedTrimesters.length ? storedTrimesters : ["1", "2", "3"])
+      : (["1", "2", "3"].includes(rawTrimester) ? [rawTrimester] : []);
+
+  for (const trimester of trimesters) {
+    const scores = await getStudentCotationScores(student, trimester);
+    const availableSubjects = Object.entries(scores).filter(([, values]) =>
+      values && (values.tj !== null || values.ex !== null)
+    );
+    if (!availableSubjects.length) continue;
+
+    const target = merged[trimester] || (rawTrimester === trimester ? bulletin : null) || {};
+    const skills = { ...(target.skills || {}) };
+    availableSubjects.forEach(([subject, values]) => {
+      const current = skills[subject] && typeof skills[subject] === "object" ? skills[subject] : {};
+      const next = { ...current };
+      if ((next.tj === undefined || next.tj === null || next.tj === "") && values.tj !== null) {
+        next.tj = Number(values.tj.toFixed(2));
+      }
+      if ((next.ex === undefined || next.ex === null || next.ex === "") && values.ex !== null) {
+        next.ex = Number(values.ex.toFixed(2));
+      }
+      skills[subject] = next;
+    });
+    merged[trimester] = { ...target, trimester, skills };
+  }
+
+  return merged;
+}
 async function verifySelectedStudentCotation(force) {
   if (!selectedStudent) return { missing: [], found: {} };
   const tri = document.getElementById("bTrimestre") && document.getElementById("bTrimestre").value || BULLETIN.trimestre || "1";
@@ -16225,31 +16279,57 @@ ensureCotationPage = function() {
     const page = document.getElementById('page-cotation');
     if (!page || document.getElementById('cotImportCard')) return;
     const card = document.createElement('div');
-    card.className = 'card';
+    card.className = 'card cot-import-card';
     card.id = 'cotImportCard';
-    card.style.cssText = 'padding:14px;margin:10px 0;border-left:4px solid #c9a227;';
+    card.style.cssText = 'padding:18px 20px;margin:14px 0;border:1px solid #e5eaf1;border-left:4px solid #c9a227;border-radius:14px;box-shadow:0 5px 18px rgba(15,61,114,.06);';
     card.innerHTML = `
-      <div style="font-weight:800;color:#0f3d72;margin-bottom:5px;"><i class="fas fa-file-import"></i> Importer une fiche de cotation remplie</div>
-      <div style="font-size:.78rem;color:var(--txt-lt);margin-bottom:12px;">Téléchargez le modèle Excel, remplissez les points des élèves, puis réimportez-le. Les notes seront enregistrées directement dans Firebase pour le type d'évaluation choisi.</div>
-      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;">
-        <div class="f-group" style="min-width:150px;">
-          <label class="f-label">Type d'évaluation</label>
+      <style>
+        #cotImportCard .cot-import-title{display:flex;align-items:center;gap:9px;color:#0f3d72;font-size:1rem;font-weight:800;margin-bottom:6px}
+        #cotImportCard .cot-import-title i{width:30px;height:30px;display:grid;place-items:center;border-radius:9px;background:#eef4fb;color:#1a5ca8}
+        #cotImportCard .cot-import-help{font-size:.8rem;line-height:1.55;color:var(--txt-lt);margin:0 0 16px}
+        #cotImportCard .cot-import-grid{display:grid;grid-template-columns:minmax(145px,.65fr) minmax(220px,1fr) minmax(260px,2fr);gap:12px;align-items:end}
+        #cotImportCard .cot-import-field{min-width:0}
+        #cotImportCard .cot-import-field .f-label{display:block;margin:0 0 6px;font-size:.72rem;font-weight:800;letter-spacing:.04em;color:#526174;text-transform:uppercase}
+        #cotImportCard .cot-import-field .f-input{width:100%;min-height:44px;box-sizing:border-box;border:1px solid #dce3ec;border-radius:9px;background:#fff;padding:9px 11px}
+        #cotImportCard .cot-import-download{width:100%;min-height:44px;justify-content:center;white-space:normal}
+        #cotImportCard #cotImportFileInput{font-size:.78rem;padding:7px}
+        #cotImportCard #cotImportFileInput::file-selector-button{border:0;border-radius:6px;background:#eef4fb;color:#174b80;font-weight:700;padding:7px 10px;margin-right:9px;cursor:pointer}
+        #cotImportCard .cot-import-list{margin-top:12px;display:grid;gap:6px}
+        #cotImportCard .cot-import-file-row{display:flex;align-items:center;gap:9px;padding:9px 11px;border:1px solid #e5eaf1;border-radius:9px;background:#f8fafc;font-size:.78rem}
+        #cotImportCard .cot-import-file-row .cot-import-file-name{flex:1;min-width:0;overflow-wrap:anywhere;color:#334155}
+        #cotImportCard .cot-import-file-row .cot-import-file-size{color:#64748b;white-space:nowrap;font-size:.72rem}
+        #cotImportCard .cot-import-empty{padding:10px 12px;border:1px dashed #d8e0ea;border-radius:9px;color:#7b8797;background:#fbfcfe;font-size:.76rem}
+        #cotImportCard .cot-import-actions{display:flex;gap:9px;flex-wrap:wrap;align-items:center;margin-top:13px;padding-top:12px;border-top:1px solid #edf0f4}
+        #cotImportCard .cot-import-actions .btn{min-height:40px}
+        #cotImportCard #cotRunImport:disabled{opacity:.5;cursor:not-allowed;filter:grayscale(.2)}
+        #cotImportCard #cotImportFeedback{font-size:.8rem;line-height:1.5;margin-top:10px}
+        @media(max-width:720px){#cotImportCard .cot-import-grid{grid-template-columns:1fr 1fr}#cotImportCard .cot-import-file-field{grid-column:1/-1}}
+        @media(max-width:480px){#cotImportCard{padding:14px!important}#cotImportCard .cot-import-grid{grid-template-columns:1fr}#cotImportCard .cot-import-file-field{grid-column:auto}#cotImportCard .cot-import-actions{flex-direction:column;align-items:stretch}#cotImportCard .cot-import-actions .btn{width:100%;justify-content:center}}
+      </style>
+      <div class="cot-import-title"><i class="fas fa-file-import"></i><span>Importer une fiche de cotation remplie</span></div>
+      <p class="cot-import-help">Téléchargez le modèle Excel, complétez les points des élèves, puis sélectionnez le fichier rempli. Les notes seront enregistrées dans Firebase après vérification.</p>
+      <div class="cot-import-grid">
+        <div class="cot-import-field">
+          <label class="f-label" for="cotImportType">Type d'évaluation</label>
           <select class="f-input" id="cotImportType" onchange="cotImportTypeChange(this.value)">
             <option value="EX">Examen</option><option value="TJ">Test</option>
           </select>
         </div>
-        <button class="btn btn-gold" type="button" onclick="downloadCotationExcelTemplate()"><i class="fas fa-file-excel"></i> Télécharger le modèle Excel</button>
-        <div class="f-group" style="min-width:220px;flex:1;">
-          <label class="f-label">Fiches Excel remplies (.xlsx)</label>
+        <div class="cot-import-field">
+          <label class="f-label">Modèle à remplir</label>
+          <button class="btn btn-gold cot-import-download" type="button" onclick="downloadCotationExcelTemplate()"><i class="fas fa-file-excel"></i> Télécharger le modèle Excel</button>
+        </div>
+        <div class="cot-import-field cot-import-file-field">
+          <label class="f-label" for="cotImportFileInput">Fiche remplie (.xlsx, .xls)</label>
           <input class="f-input" id="cotImportFileInput" type="file" accept=".xlsx,.xls" multiple onchange="cotQueueImportFiles(this.files)">
         </div>
       </div>
-      <div id="cotImportFileList" style="margin-top:10px;"></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+      <div id="cotImportFileList" class="cot-import-list"></div>
+      <div class="cot-import-actions">
         <button class="btn btn-ghost" type="button" id="cotDeleteSelectedFiles" onclick="cotDeleteSelectedImportFiles()" style="display:none;"><i class="fas fa-trash"></i> Supprimer les fichiers sélectionnés</button>
         <button class="btn btn-blue" type="button" id="cotRunImport" onclick="importCotationExcelFiles()" disabled><i class="fas fa-upload"></i> Importer les fiches sélectionnées</button>
       </div>
-      <div id="cotImportFeedback" style="font-size:.8rem;margin-top:10px;"></div>
+      <div id="cotImportFeedback" role="status" aria-live="polite"></div>
     `;
     const anchor = page.querySelector('.card');
     if (anchor) anchor.insertAdjacentElement('afterend', card);
@@ -16353,11 +16433,12 @@ ensureCotationPage = function() {
     const del = document.getElementById('cotDeleteSelectedFiles');
     if (!box) return;
     box.innerHTML = cotImportFiles.length ? cotImportFiles.map((f,i) =>
-      '<label style="display:flex;align-items:center;gap:8px;padding:7px 9px;border:1px solid var(--bdr);border-radius:8px;margin:4px 0;font-size:.78rem;">' +
+      '<label class="cot-import-file-row">' +
       '<input type="checkbox" class="cot-import-file-check" data-index="' + i + '">' +
-      '<i class="fas fa-file-excel" style="color:#15803d;"></i><span style="flex:1;overflow-wrap:anywhere;">' + f.name.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])) + '</span>' +
-      '<small>' + (f.size/1024).toFixed(1) + ' Ko</small></label>'
-    ).join('') : '<div style="color:var(--txt-lt);font-size:.76rem;">Aucun fichier sélectionné.</div>';
+      '<i class="fas fa-file-excel" style="color:#15803d;font-size:1rem;"></i>' +
+      '<span class="cot-import-file-name">' + f.name.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])) + '</span>' +
+      '<small class="cot-import-file-size">' + (f.size/1024).toFixed(1) + ' Ko</small></label>'
+    ).join('') : '<div class="cot-import-empty"><i class="far fa-folder-open" style="margin-right:6px;"></i>Aucun fichier sélectionné pour le moment.</div>';
     if (run) run.disabled = !cotImportFiles.length;
     if (del) del.style.display = cotImportFiles.length ? '' : 'none';
   }
