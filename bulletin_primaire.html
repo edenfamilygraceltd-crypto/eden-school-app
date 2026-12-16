@@ -1390,6 +1390,11 @@ function formatBulletinDecimal(value) {
   const numeric = Number(value);
   return Number.isFinite(numeric) ? numeric.toFixed(1) : '';
 }
+function roundBulletinDecimal(value) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return 0;
+  return Math.round((numeric + Number.EPSILON) * 10) / 10;
+}
 function roundDecimal(num) {
   const numeric = Number(num);
   if (!Number.isFinite(numeric)) return 0;
@@ -2612,10 +2617,42 @@ async function saveAnnualBulletins(selectedStudentId) {
 }
 
 // ===== PRINT =====
+function mergeSavedAnnualScores(data, savedScores) {
+  const savedRows = new Map((Array.isArray(savedScores) ? savedScores : [])
+    .map(row => [String(row.subject || '').trim().toLowerCase(), row]));
+  const totalFor = term => roundDecimal((Number(term?.test) || 0) + (Number(term?.ex) || 0));
+
+  data.rows = data.rows.map(row => {
+    const saved = savedRows.get(String(row.subject || '').trim().toLowerCase()) || {};
+    const t1 = saved.t1 || row.t1 || { test: 0, ex: 0 };
+    const t2 = saved.t2 || row.t2 || { test: 0, ex: 0 };
+    const t3 = row.t3 || { test: 0, ex: 0 };
+    const maxPerTerm = (Number(row.maxTest) || 0) + (Number(row.maxEx) || 0);
+    const annualTotal = roundDecimal(totalFor(t1) + totalFor(t2) + totalFor(t3));
+    const annualMax = maxPerTerm * 3;
+
+    return {
+      ...row,
+      t1: { ...t1, total: totalFor(t1) },
+      t2: { ...t2, total: totalFor(t2) },
+      t3: { ...t3, total: totalFor(t3) },
+      annualMax,
+      annualTotal,
+      annualPct: annualMax ? formatDecimal(annualTotal / annualMax * 100) : '0.0'
+    };
+  });
+  data.tri = [1, 2, 3].map(term => roundDecimal(data.rows.reduce((sum, row) => sum + row[`t${term}`].total, 0)));
+  data.totalAnnual = roundDecimal(data.tri.reduce((sum, total) => sum + total, 0));
+  data.annualPct = ANNUAL_MAX_GRAND ? formatDecimal(data.totalAnnual / ANNUAL_MAX_GRAND * 100) : '0.0';
+  data.maxGrand = ANNUAL_MAX_GRAND;
+  return data;
+}
+
 async function previewAndPrint(){
   const name=document.getElementById('student-name-input').value.trim();
   if(!name){toast('Nom élève manquant','error');return;}
   const data=collectScores();
+  let savedScores=[];
   // Try to fetch existing bulletin to get trimester places
   let trim1Place=null, trim2Place=null, trim3Place=null;
   try{
@@ -2625,12 +2662,14 @@ async function previewAndPrint(){
       const snap = await db.ref(primaryBulletinPath(className,studentId,selectedStudent)).once('value');
       if(snap.exists()){
         const b = snap.val();
+        savedScores=Array.isArray(b.scores)?b.scores:[];
         trim1Place = b.trim1Place || null;
         trim2Place = b.trim2Place || null;
         trim3Place = b.trim3Place || null;
       }
     }
   }catch(e){console.warn('Impossible de charger les places de trimestre pour l'+'aperçu',e)}
+  if(currentTrim===3)mergeSavedAnnualScores(data,savedScores);
 
   document.getElementById('print-area').innerHTML=buildBulletinHtml({
     studentName:name,
@@ -2646,6 +2685,7 @@ async function previewAndPrint(){
     directorDate:document.getElementById('director-bulletin-date')?.value||'',
     directorName:document.getElementById('director-bulletin-name')?.value.trim()||'',
     data,
+    trimester:isAnnualMode?'annuel':String(currentTrim||1),
     trim1Place,trim2Place,trim3Place
   });
   window.print();
@@ -2700,6 +2740,9 @@ function buildBulletinHtml(b) {
   const trim3Pct = trim3PctRaw !== '' ? formatBulletinDecimal(trim3PctRaw) : '';
   const annualPlace = b.annualPlace || b.place || '';
   const teacherVisible = primaryTeacherNameVisible(b);
+  const bulletinTrim = String(b.trimester ?? b.trimestre ?? (isAnnualMode ? 'annuel' : currentTrim || 'annuel'));
+  const examTrim = Number(bulletinTrim);
+  const examUsesAnnualTotals = bulletinTrim.toLowerCase().includes('annu') || examTrim === 3 || (examTrim !== 1 && examTrim !== 2);
 
   // Icônes pédagogiques pour la colonne Matières, comme sur le modèle visuel fourni.
   const subjectIcon = (subject) => {
@@ -2729,9 +2772,26 @@ function buildBulletinHtml(b) {
   const grandPct = d.totalAnnual ? formatBulletinDecimal(d.annualPct)+'%' : '';
 
   // ── Tableau 2 — only the 6 main subjects (no Art/Phys) —
-  const tbl2Rows = d.rows.filter(r => SUBJECTS_EXAM.includes(r.subject)).map(r => {
-    const subMax = r.annualMax;
-    const subTotal = r.annualTotal ? Math.round(Number(r.annualTotal) * 10) / 10 : 0;
+  const examRows = d.rows.filter(r => SUBJECTS_EXAM.includes(r.subject));
+  const examPeriodTotal = (r) => {
+    if (examUsesAnnualTotals) {
+      return ['t1', 't2', 't3'].reduce((sum, key) => {
+        const term = r[key] || {};
+        const total = Number(term.total);
+        return sum + (Number.isFinite(total) ? total : (Number(term.test) || 0) + (Number(term.ex) || 0));
+      }, 0);
+    }
+    const term = r[`t${examTrim}`] || {};
+    const total = Number(term.total);
+    return Number.isFinite(total) ? total : (Number(term.test) || 0) + (Number(term.ex) || 0);
+  };
+  const examPeriodMax = (r) => {
+    const termMax = Number(r.maxTotal) || (Number(r.maxTest) || 0) + (Number(r.maxEx) || 0);
+    return examUsesAnnualTotals ? (Number(r.annualMax) || termMax * 3) : termMax;
+  };
+  const tbl2Rows = examRows.map(r => {
+    const subMax = examPeriodMax(r);
+    const subTotal = examPeriodTotal(r) ? Math.round(examPeriodTotal(r) * 10) / 10 : 0;
     const subPct = subMax && subTotal ? formatBulletinDecimal(subTotal/subMax*100) + '%' : '';
     const g = subMax && subTotal ? grade(parseFloat(subTotal/subMax*100)) : '';
     const gradeClass = g ? 'bul-grade-'+g.toLowerCase() : '';
@@ -2745,9 +2805,8 @@ function buildBulletinHtml(b) {
     </tr>`;
   }).join('');
 
-  const examSubjects = d.rows.filter(r => SUBJECTS_EXAM.includes(r.subject));
-  const examTotal = examSubjects.reduce((s,r)=>s+r.annualTotal,0);
-  const examMax = examSubjects.reduce((s,r)=>s+r.annualMax,0);
+  const examTotal = examRows.reduce((sum, r) => sum + examPeriodTotal(r), 0);
+  const examMax = examRows.reduce((sum, r) => sum + examPeriodMax(r), 0);
   const examPct = examMax && examTotal ? formatBulletinDecimal(examTotal/examMax*100) + '%' : '';
 
   // ── Logos — use local assets to avoid DNS failure (ERR_NAME_NOT_RESOLVED) ──
@@ -3652,23 +3711,23 @@ async function loadPalmares(){
 
     if (selectedTrim === '1') {
       displayTotal = trim1Total;
-      computedPct = trim1Total ? formatDecimal(trim1Total / 1000 * 100) : '0.0';
+      computedPct = roundBulletinDecimal(trim1Total / 1000 * 100);
     } else if (selectedTrim === '2') {
       displayTotal = trim2Total;
-      computedPct = trim2Total ? formatDecimal(trim2Total / 1000 * 100) : '0.0';
+      computedPct = roundBulletinDecimal(trim2Total / 1000 * 100);
     } else if (selectedTrim === '3') {
       displayTotal = trim3Total;
-      computedPct = trim3Total ? formatDecimal(trim3Total / 1000 * 100) : '0.0';
+      computedPct = roundBulletinDecimal(trim3Total / 1000 * 100);
     } else {
       const annualAvg = (trim1Total + trim2Total + trim3Total) / 3;
       displayTotal = annualAvg;
       computedPct = annualAvg > 0
-        ? formatDecimal(annualAvg / 1000 * 100)
+        ? roundBulletinDecimal(annualAvg / 1000 * 100)
         : (Number(b.annualPct) > 0
-            ? formatDecimal(Number(b.annualPct))
+            ? roundBulletinDecimal(b.annualPct)
             : (Number(b.annualPercentage) > 0
-                ? formatDecimal(Number(b.annualPercentage))
-                : '0.0'));
+                ? roundBulletinDecimal(b.annualPercentage)
+                : 0));
     }
 
     const grade = gradeLabel(Number(computedPct));
@@ -3731,7 +3790,7 @@ async function loadPalmares(){
       <td>${s.class}</td>
       <td>${s.branch}</td>
       <td>${formatDecimal(s.total)} ${selectedTrim === 'annuel' ? '/ 1000 (annuel)' : '/ 1000'}</td>
-      <td>${formatDecimal(s.percentage)}%</td>
+      <td>${formatBulletinDecimal(s.percentage)}%</td>
       <td>${s.grade}</td>
       <td>${s.conduct}</td>
       <td class="palmares-actions">
@@ -3897,7 +3956,7 @@ function printSingleFromPalmares(key){
       const b=allBulletins.find(x=>x._key===key);if(!b){toast('Bulletin introuvable','error');return;}
       const mockData={rows:b.scores||[],tri:[0,0,0],totalAnnual:b.annualTotal||0,annualPct:b.annualPct||0,maxGrand:b.maxGrand||3000};
       if(b.scores)b.scores.forEach(r=>{mockData.tri[0]+=r.t1?.total||0;mockData.tri[1]+=r.t2?.total||0;mockData.tri[2]+=r.t3?.total||0;});
-      document.getElementById('print-area').innerHTML=buildBulletinHtml({studentName:b.studentName,branch:b.branch,class:b.class,teacher:b.teacherName,date:b.bulletinDate,remarqueDelib:b.remarqueDelib,conduite:b.conduite,data:mockData,place:b.place,trim1Place:b.trim1Place,trim2Place:b.trim2Place,trim3Place:b.trim3Place});
+      document.getElementById('print-area').innerHTML=buildBulletinHtml({studentName:b.studentName,branch:b.branch,class:b.class,teacher:b.teacherName,date:b.bulletinDate,remarqueDelib:b.remarqueDelib,conduite:b.conduite,data:mockData,trimester:document.getElementById('trimester-select')?.value||'annuel',place:b.place,trim1Place:b.trim1Place,trim2Place:b.trim2Place,trim3Place:b.trim3Place});
       window.print();
     }},
     {label:'Annuler',cls:'btn-ghost',action:null}
@@ -3923,7 +3982,7 @@ function printBulletinPreview(){
 window.addEventListener('afterprint',()=>{if(document.body.classList.contains('bulletin-preview-active'))document.body.classList.add('bulletin-preview-active');});
 
 async function viewBulletin(studentId){
-  const selectedTrim = isAnnualMode ? 'annuel' : String(currentTrim || 1);
+  const selectedTrim = document.getElementById('trimester-select')?.value || (isAnnualMode ? 'annuel' : String(currentTrim || 1));
   if (!studentId) {
     toast('Erreur: ID étudiant manquant', 'error');
     return;
@@ -4013,6 +4072,7 @@ async function viewBulletin(studentId){
         remarqueDelib: b.remarqueDelib || '',
         conduite: b.conduite || student.conduct || student.conduite || '',
         data: mockData,
+        trimester: selectedTrim,
         place: place,
         trim1Place: b.trim1Place || null,
         trim2Place: b.trim2Place || null,
@@ -4252,6 +4312,9 @@ async function assignPlaces(){
   const totalStudents = rankedStudents.length;
   const selectedTrim = (document.getElementById('trimester-select') && document.getElementById('trimester-select').value) || 'annuel';
 
+  rankedStudents.forEach(s => {
+    s.percentage = roundBulletinDecimal(s.percentage);
+  });
   rankedStudents.sort((a, b) => b.percentage - a.percentage);
   assignRankWithTies(rankedStudents);
 
@@ -4370,7 +4433,7 @@ async function downloadZip(){
     b.place = i+1; // Assign place
     const mockData={rows:b.scores||[],tri:[0,0,0],totalAnnual:b.annualTotal||0,annualPct:b.annualPct||0,maxGrand:b.maxGrand||3000};
     if(b.scores)b.scores.forEach(r=>{mockData.tri[0]+=r.t1?.total||0;mockData.tri[1]+=r.t2?.total||0;mockData.tri[2]+=r.t3?.total||0;});
-    const inner=buildBulletinHtml({studentName:b.studentName,branch:b.branch,class:b.class,teacher:b.teacherName,showTeacherName,date:b.bulletinDate,remarqueDelib:b.remarqueDelib,conduite:b.conduite,data:mockData,place:b.place,trim1Place:b.trim1Place,trim2Place:b.trim2Place,trim3Place:b.trim3Place});
+    const inner=buildBulletinHtml({studentName:b.studentName,branch:b.branch,class:b.class,teacher:b.teacherName,showTeacherName,date:b.bulletinDate,remarqueDelib:b.remarqueDelib,conduite:b.conduite,data:mockData,trimester:selectedTrim,place:b.place,trim1Place:b.trim1Place,trim2Place:b.trim2Place,trim3Place:b.trim3Place});
     const full=`<!DOCTYPE html><html><head>
 <link rel="icon" type="image/png" sizes="32x32" href="/asset/img/logo_eden.png">
     <link rel="apple-touch-icon" href="/asset/img/logo_eden.png">
