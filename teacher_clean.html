@@ -16668,7 +16668,7 @@ ensureCotationPage = function() {
             .sort((a,b)=>a.x-b.x).map(w=>w.text).join(' ').replace(/[^A-Za-zÀ-ÿ' -]/g,' ').trim();
           const numeric = line.words.filter(w => {
             const x=w.x/canvas.width;
-            return x>=.26 && x<=.89 && /^\d{1,3}(?:[.,]\d+)?$/.test(w.text.replace(/[Oo]/g,'0'));
+            return x>=.255 && x<=.985 && /^\d{1,3}(?:[.,]\d+)?$/.test(w.text.replace(/[Oo]/g,'0'));
           }).sort((a,b)=>a.x-b.x).map(w=>Number(w.text.replace(/[Oo]/g,'0').replace(',','.')));
           if (name.length>=4 && numeric.length>=20) rows.push({page:pageNo,name,scores:numeric.slice(0,20)});
         });
