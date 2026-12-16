@@ -2648,7 +2648,20 @@ async function previewAndPrint(){
 }
 
 // ===== BUILD BULLETIN HTML — A4 PORTRAIT FIDÈLE AU PDF =====
-function buildUpperLevelBulletinHtml(b){
+function primaryTeacherNameVisible(b = {}) {
+  if (typeof isAnnualMode !== 'undefined' && isAnnualMode) return true;
+
+  const raw = String(
+    b?.trimester ?? b?.trimestre ?? b?.period ?? b?.periode ?? b?.bulletinTrimester ?? ''
+  ).trim().toUpperCase();
+  if (/^(BN|ANNU|ANNUEL|ANNUELLE|ANNUAL)$/.test(raw) || raw.includes('ANNU')) return true;
+  if (/^(3|T3|TRIM3|TRIMESTRE3|3E|3ÈME|3EME)$/.test(raw) || raw.includes('TRIMESTRE 3') || raw.includes('TRIMESTRE3')) return true;
+
+  if (typeof currentTrim !== 'undefined' && Number(currentTrim) === 3) return true;
+  return false;
+}
+
+function buildUpperLevelBulletinHtml(b) {
   const d=b.data||{},rows=Array.isArray(d.rows)?d.rows:[],fmt=v=>formatDecimal(Number(v)||0);
   const savedTrim=Number(b.trimestre||b.trimester||currentTrim||0);
   const termIndexes=isAnnualMode||savedTrim<1||savedTrim>3?[0,1,2]:[savedTrim-1];
@@ -2666,7 +2679,8 @@ function buildUpperLevelBulletinHtml(b){
   const examPct=totals.maxExam?fmt(totals.exam/totals.maxExam*100)+'%':'—';
   const totalPct=totals.maxTotal?fmt(totals.total/totals.maxTotal*100)+'%':'—';
   const period=termIndexes.length===1?'TERM '+(termIndexes[0]+1):'ANNUAL REPORT';
-  return '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Upper Level Report Card</title><style>@page{size:A4 portrait;margin:14mm}body{font-family:Arial,sans-serif;padding:12px;color:#111}.head{text-align:center;font-weight:bold;margin-bottom:12px}.meta{display:flex;gap:16px;flex-wrap:wrap;margin:12px 0;font-size:12px;font-weight:bold}table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px}th,td{border:1px solid #384b2e;text-align:center;padding:8px 4px;background:#8dbb5f}th{font-weight:900;background:#73a94b}.subject{background:#e31911;color:#111;text-align:left;font-weight:bold;width:40%}.total td{font-weight:900}.total td:first-child{background:#e31911}.percent td,.position td{font-weight:bold;background:#a6cc7d}.percent td:first-child,.position td:first-child{background:#e31911;color:#111}</style></head><body><div class="head"><h2>EDEN FAMILY SCHOOL</h2><h3>UPPER LEVEL REPORT CARD — '+period+'</h3></div><div class="meta"><span>STUDENT: '+escapeHtml(b.studentName||'—')+'</span><span>CLASS: '+escapeHtml(b.class||'—')+'</span><span>BRANCH: '+escapeHtml(b.branch||'—')+'</span><span>TEACHER: '+escapeHtml(b.teacher||'—')+'</span><span>YEAR: '+escapeHtml(primaryYear())+'</span></div><table><thead><tr><th class="subject">SUBJECT</th><th>TEST</th><th>EXAM</th><th>TOT</th></tr></thead><tbody>'+body+totalRow+'<tr class="percent"><td class="subject">PERCENTAGE</td><td>'+testPct+'</td><td>'+examPct+'</td><td>'+totalPct+'</td></tr><tr class="position"><td class="subject">POSITION</td><td colspan="3">'+escapeHtml(b.place||'—')+'</td></tr></tbody></table></body></html>';
+  const teacherVisible = primaryTeacherNameVisible(b);
+  return '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Upper Level Report Card</title><style>@page{size:A4 portrait;margin:14mm}body{font-family:Arial,sans-serif;padding:12px;color:#111}.head{text-align:center;font-weight:bold;margin-bottom:12px}.meta{display:flex;gap:16px;flex-wrap:wrap;margin:12px 0;font-size:12px;font-weight:bold}table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px}th,td{border:1px solid #384b2e;text-align:center;padding:8px 4px;background:#8dbb5f}th{font-weight:900;background:#73a94b}.subject{background:#e31911;color:#111;text-align:left;font-weight:bold;width:40%}.total td{font-weight:900}.total td:first-child{background:#e31911}.percent td,.position td{font-weight:bold;background:#a6cc7d}.percent td:first-child,.position td:first-child{background:#e31911;color:#111}</style></head><body><div class="head"><h2>EDEN FAMILY SCHOOL</h2><h3>UPPER LEVEL REPORT CARD — '+period+'</h3></div><div class="meta"><span>STUDENT: '+escapeHtml(b.studentName||'—')+'</span><span>CLASS: '+escapeHtml(b.class||'—')+'</span><span>BRANCH: '+escapeHtml(b.branch||'—')+'</span>'+ (teacherVisible ? '<span>TEACHER: '+escapeHtml(b.teacher||'—')+'</span>' : '') +'<span>YEAR: '+escapeHtml(primaryYear())+'</span></div><table><thead><tr><th class="subject">SUBJECT</th><th>TEST</th><th>EXAM</th><th>TOT</th></tr></thead><tbody>'+body+totalRow+'<tr class="percent"><td class="subject">PERCENTAGE</td><td>'+testPct+'</td><td>'+examPct+'</td><td>'+totalPct+'</td></tr><tr class="position"><td class="subject">POSITION</td><td colspan="3">'+escapeHtml(b.place||'—')+'</td></tr></tbody></table></body></html>';
 }
 
 function buildBulletinHtml(b) {
@@ -2677,6 +2691,7 @@ function buildBulletinHtml(b) {
   const trim2Pct = b.trim2Pct || (d.tri[1] ? formatDecimal(d.tri[1] / 1000 * 100) : '');
   const trim3Pct = b.trim3Pct || (d.tri[2] ? formatDecimal(d.tri[2] / 1000 * 100) : '');
   const annualPlace = b.annualPlace || b.place || '';
+  const teacherVisible = primaryTeacherNameVisible(b);
 
   // Icônes pédagogiques pour la colonne Matières, comme sur le modèle visuel fourni.
   const subjectIcon = (subject) => {
@@ -3370,7 +3385,7 @@ ${bulletinCSS}
     <div class="bul-info-row">
       <div class="bul-info-box wide">
         <div class="bul-info-lbl"><i class="fa-solid fa-chalkboard-user" aria-hidden="true"></i> ENSEIGNANT(E) :</div>
-        <div class="bul-info-val">${b.teacher}</div>
+        <div class="bul-info-val">${teacherVisible ? b.teacher : '—'}</div>
       </div>
       <div class="bul-info-box">
         <div class="bul-info-lbl"><i class="fa-solid fa-school" aria-hidden="true"></i> BRANCHE :</div>
