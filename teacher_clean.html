@@ -16214,6 +16214,272 @@ ensureCotationPage = function() {
       if (!e.target.closest('#addStuModal') && !e.target.closest('[onclick="showAddStudentModal()"]')) {}
     });
   });
+
+  /* ===== Import / export de fiches de cotation Excel ===== */
+  let cotImportFiles = [];
+  let cotImportPreview = [];
+
+  const _ensureCotationPageWithImport = ensureCotationPage;
+  ensureCotationPage = function() {
+    _ensureCotationPageWithImport();
+    const page = document.getElementById('page-cotation');
+    if (!page || document.getElementById('cotImportCard')) return;
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.id = 'cotImportCard';
+    card.style.cssText = 'padding:14px;margin:10px 0;border-left:4px solid #c9a227;';
+    card.innerHTML = `
+      <div style="font-weight:800;color:#0f3d72;margin-bottom:5px;"><i class="fas fa-file-import"></i> Importer une fiche de cotation remplie</div>
+      <div style="font-size:.78rem;color:var(--txt-lt);margin-bottom:12px;">Téléchargez le modèle Excel, remplissez les points des élèves, puis réimportez-le. Les notes seront enregistrées directement dans Firebase pour le type d'évaluation choisi.</div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;">
+        <div class="f-group" style="min-width:150px;">
+          <label class="f-label">Type d'évaluation</label>
+          <select class="f-input" id="cotImportType" onchange="cotImportTypeChange(this.value)">
+            <option value="EX">Examen</option><option value="TJ">Test</option>
+          </select>
+        </div>
+        <button class="btn btn-gold" type="button" onclick="downloadCotationExcelTemplate()"><i class="fas fa-file-excel"></i> Télécharger le modèle Excel</button>
+        <div class="f-group" style="min-width:220px;flex:1;">
+          <label class="f-label">Fiches Excel remplies (.xlsx)</label>
+          <input class="f-input" id="cotImportFileInput" type="file" accept=".xlsx,.xls" multiple onchange="cotQueueImportFiles(this.files)">
+        </div>
+      </div>
+      <div id="cotImportFileList" style="margin-top:10px;"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+        <button class="btn btn-ghost" type="button" id="cotDeleteSelectedFiles" onclick="cotDeleteSelectedImportFiles()" style="display:none;"><i class="fas fa-trash"></i> Supprimer les fichiers sélectionnés</button>
+        <button class="btn btn-blue" type="button" id="cotRunImport" onclick="importCotationExcelFiles()" disabled><i class="fas fa-upload"></i> Importer les fiches sélectionnées</button>
+      </div>
+      <div id="cotImportFeedback" style="font-size:.8rem;margin-top:10px;"></div>
+    `;
+    const anchor = page.querySelector('.card');
+    if (anchor) anchor.insertAdjacentElement('afterend', card);
+    else page.appendChild(card);
+    const typeSelect = card.querySelector('#cotImportType');
+    if (typeSelect) typeSelect.value = cotationState.type === 'EX' ? 'EX' : 'TJ';
+    renderCotImportFileList();
+  };
+
+  const _cotImportTypeToggleOriginal = onCotTypeToggle;
+  onCotTypeToggle = async function(type) {
+    const result = await _cotImportTypeToggleOriginal(type);
+    const selector = document.getElementById('cotImportType');
+    if (selector) selector.value = type === 'EX' ? 'EX' : 'TJ';
+    return result;
+  };
+
+  async function ensureCotationXlsxLibrary() {
+    if (window.XLSX) return;
+    await new Promise((resolve, reject) => {
+      const existing = document.querySelector('script[data-cotation-xlsx]');
+      if (existing) { existing.addEventListener('load', resolve, {once:true}); existing.addEventListener('error', reject, {once:true}); return; }
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
+      script.dataset.cotationXlsx = '1';
+      script.onload = resolve; script.onerror = () => reject(new Error('Bibliothèque Excel indisponible.'));
+      document.head.appendChild(script);
+    });
+  }
+
+  function cotImportTypeChange(type) {
+    if (type !== 'EX' && type !== 'TJ') return;
+    if (String(cotationState.type) !== type) onCotTypeToggle(type);
+  }
+
+  function cotationExcelMeta() {
+    const subject = cotationState.subject;
+    if (!subject || subject === 'all' || !COTATION_SUBJECTS[subject]) throw new Error('Choisissez une seule matière avant de créer le modèle.');
+    const config = COTATION_SUBJECTS[subject];
+    return {
+      format: 'EDEN_COTATION_V1',
+      branch: getCurrentTeacherBranchNormalized(),
+      className: cotationState.className,
+      subject: subject,
+      subjectLabel: config.label,
+      trimester: String(cotationState.trimestre),
+      type: cotationState.type,
+      assessmentId: cotationState.type === 'EX' ? 'exam' : (cotationState.assessmentId || 'test_1'),
+      assessmentLabel: getCotationCurrentAssessment().label,
+      academicYear: academicYear || '2026-2027',
+      subBranches: config.subBranches,
+      maxes: config.subBranches.map(sb => getCotationSubBranchMax(subject, sb)),
+      exportedAt: new Date().toISOString()
+    };
+  }
+
+  async function downloadCotationExcelTemplate() {
+    try {
+      await ensureCotationXlsxLibrary();
+      const meta = cotationExcelMeta();
+      const students = (allStudents || []).filter(st =>
+        (!currentTeacher || isStudentMatch(st, currentTeacher)) &&
+        areClassesCompatible(st.classes || st.classe || st.class || '', [meta.className])
+      );
+      if (!students.length) throw new Error('Aucun élève autorisé trouvé pour cette classe.');
+      const data = [
+        ['ID ÉLÈVE', 'NOM COMPLET', 'CLASSE', ...meta.subBranches, 'TOTAL (calculé)'],
+        ...students.map(st => {
+          const row = [String(st._id || st.id), buildStudentDisplayName(st), st.classes || st.classe || st.class || meta.className];
+          meta.subBranches.forEach(() => row.push(''));
+          row.push('');
+          return row;
+        })
+      ];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([
+        ['Champ','Valeur'],
+        ...Object.entries(meta).map(([k,v]) => [k, JSON.stringify(v)])
+      ]), 'INFO');
+      const ws = XLSX.utils.aoa_to_sheet(data);
+      ws['!cols'] = [{wch:24},{wch:32},{wch:14},...meta.subBranches.map(()=>({wch:18})),{wch:18}];
+      ws['!freeze'] = {xSplit:3,ySplit:1};
+      XLSX.utils.book_append_sheet(wb, ws, 'COTATION');
+      const filename = 'Cotation_' + normalizeSubjectKey(meta.subject) + '_' + meta.type + '_T' + meta.trimester + '_' + normalizeSubjectKey(meta.className) + '.xlsx';
+      XLSX.writeFile(wb, filename);
+      toast('Modèle Excel téléchargé. Remplissez uniquement les colonnes des points.', 'ok');
+    } catch (e) { toast(e.message || 'Impossible de créer le modèle Excel.', 'err'); }
+  }
+
+  function cotQueueImportFiles(fileList) {
+    Array.from(fileList || []).forEach(file => {
+      if (!/\.xlsx?$/i.test(file.name)) return;
+      if (!cotImportFiles.some(x => x.name === file.name && x.size === file.size && x.lastModified === file.lastModified)) cotImportFiles.push(file);
+    });
+    renderCotImportFileList();
+  }
+
+  function renderCotImportFileList() {
+    const box = document.getElementById('cotImportFileList');
+    const run = document.getElementById('cotRunImport');
+    const del = document.getElementById('cotDeleteSelectedFiles');
+    if (!box) return;
+    box.innerHTML = cotImportFiles.length ? cotImportFiles.map((f,i) =>
+      '<label style="display:flex;align-items:center;gap:8px;padding:7px 9px;border:1px solid var(--bdr);border-radius:8px;margin:4px 0;font-size:.78rem;">' +
+      '<input type="checkbox" class="cot-import-file-check" data-index="' + i + '">' +
+      '<i class="fas fa-file-excel" style="color:#15803d;"></i><span style="flex:1;overflow-wrap:anywhere;">' + f.name.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])) + '</span>' +
+      '<small>' + (f.size/1024).toFixed(1) + ' Ko</small></label>'
+    ).join('') : '<div style="color:var(--txt-lt);font-size:.76rem;">Aucun fichier sélectionné.</div>';
+    if (run) run.disabled = !cotImportFiles.length;
+    if (del) del.style.display = cotImportFiles.length ? '' : 'none';
+  }
+
+  function cotDeleteSelectedImportFiles() {
+    const indexes = Array.from(document.querySelectorAll('.cot-import-file-check:checked')).map(el => Number(el.dataset.index));
+    if (!indexes.length) { toast('Cochez au moins un fichier à supprimer.', 'warn'); return; }
+    cotImportFiles = cotImportFiles.filter((f,i) => !indexes.includes(i));
+    renderCotImportFileList();
+    const input = document.getElementById('cotImportFileInput');
+    if (input) input.value = '';
+  }
+
+  function cotNormalizeImportText(value) {
+    return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]/g,'');
+  }
+
+  async function readCotationExcelFile(file) {
+    const bytes = await file.arrayBuffer();
+    const wb = XLSX.read(bytes, {type:'array'});
+    const info = wb.Sheets.INFO, sheet = wb.Sheets.COTATION;
+    if (!info || !sheet) throw new Error(file.name + ' : onglets INFO ou COTATION manquants.');
+    const infoRows = XLSX.utils.sheet_to_json(info, {header:1, defval:''});
+    const meta = {};
+    infoRows.slice(1).forEach(row => { if (row[0]) { try { meta[row[0]] = JSON.parse(row[1]); } catch (_) { meta[row[0]] = row[1]; } } });
+    if (meta.format !== 'EDEN_COTATION_V1') throw new Error(file.name + ' : ce fichier ne provient pas du modèle Eden.');
+    const rows = XLSX.utils.sheet_to_json(sheet, {header:1, defval:''});
+    if (rows.length < 2) throw new Error(file.name + ' : aucune ligne d’élève.');
+    const headers = rows[0].map(v => String(v || '').trim());
+    const subject = meta.subject;
+    const config = COTATION_SUBJECTS[subject];
+    if (!config || !Array.isArray(meta.subBranches)) throw new Error(file.name + ' : matière non reconnue.');
+    const indexes = meta.subBranches.map(sb => headers.findIndex(h => cotNormalizeImportText(h) === cotNormalizeImportText(sb)));
+    if (indexes.some(i => i < 3)) throw new Error(file.name + ' : colonnes des sous-branches introuvables.');
+    const idIndex = headers.findIndex(h => cotNormalizeImportText(h) === 'ideleve');
+    const nameIndex = headers.findIndex(h => cotNormalizeImportText(h) === 'nomcomplet');
+    const records = [];
+    rows.slice(1).forEach((row, rowIndex) => {
+      const id = String(row[idIndex] || '').trim();
+      const name = String(row[nameIndex] || '').trim();
+      if (!id && !name) return;
+      let student = id ? (allStudents || []).find(st => String(st._id || st.id) === id) : null;
+      if (!student && name) {
+        const matches = (allStudents || []).filter(st => cotNormalizeImportText(buildStudentDisplayName(st)) === cotNormalizeImportText(name) && areClassesCompatible(st.classes || st.classe || st.class || '', [meta.className]));
+        if (matches.length > 1) throw new Error(file.name + ' : nom en double à la ligne ' + (rowIndex + 2) + '. Conservez l’ID élève du modèle.');
+        student = matches[0] || null;
+      }
+      if (!student || !areClassesCompatible(student.classes || student.classe || student.class || '', [meta.className]) || (currentTeacher && !isStudentMatch(student,currentTeacher))) {
+        throw new Error(file.name + ' : élève non autorisé ou introuvable à la ligne ' + (rowIndex + 2) + ' (' + (name || id) + ').');
+      }
+      const sid = String(student._id || student.id), scores = {};
+      meta.subBranches.forEach((sb,i) => {
+        const raw = row[indexes[i]];
+        if (raw === '' || raw === null || raw === undefined) return;
+        const score = Number(raw), max = Number((meta.maxes || [])[i] || getCotationSubBranchMax(subject,sb));
+        if (!Number.isFinite(score) || score < 0 || score > max) throw new Error(file.name + ' : note invalide pour ' + buildStudentDisplayName(student) + ' / ' + sb + ' (maximum ' + max + ').');
+        scores[normalizeSubjectKey(sb)] = score;
+      });
+      if (Object.keys(scores).length) records.push({studentId:sid, studentName:buildStudentDisplayName(student), scores});
+    });
+    if (String(meta.type) !== 'EX' && String(meta.type) !== 'TJ') throw new Error(file.name + ' : type d’évaluation invalide.');
+    if (!meta.className || !meta.trimester || !meta.branch) throw new Error(file.name + ' : informations de classe/trimestre/branche incomplètes.');
+    return {fileName:file.name,meta,records};
+  }
+
+  async function importCotationExcelFiles() {
+    const feedback = document.getElementById('cotImportFeedback');
+    const button = document.getElementById('cotRunImport');
+    if (!cotImportFiles.length) return;
+    try {
+      if (button) { button.disabled = true; button.textContent = 'Lecture des fichiers…'; }
+      await ensureCotationXlsxLibrary();
+      const parsed = [];
+      for (const file of cotImportFiles) parsed.push(await readCotationExcelFile(file));
+      const selectedType = document.getElementById('cotImportType')?.value || (cotationState.type === 'EX' ? 'EX' : 'TJ');
+      const typeMismatch = parsed.find(item => item.meta.type !== selectedType);
+      if (typeMismatch) throw new Error(typeMismatch.fileName + ' : cette fiche est un ' + (typeMismatch.meta.type === 'EX' ? 'EXAMEN' : 'TEST') + ', alors que vous avez sélectionné ' + (selectedType === 'EX' ? 'EXAMEN' : 'TEST') + '.');
+      const invalidContext = parsed.find(item =>
+        String(item.meta.branch).toLowerCase() !== String(getCurrentTeacherBranchNormalized()).toLowerCase() ||
+        String(item.meta.academicYear) !== String(academicYear || '2026-2027')
+      );
+      if (invalidContext) throw new Error(invalidContext.fileName + ' : branche ou année scolaire différente de votre session.');
+      const totalRows = parsed.reduce((n,item)=>n+item.records.length,0);
+      if (!totalRows) throw new Error('Aucune note renseignée dans les fichiers sélectionnés.');
+      const summary = parsed.map(item => item.fileName + ' : ' + item.records.length + ' élève(s), ' + item.meta.subjectLabel + ', ' + (item.meta.type === 'EX' ? 'Examen' : 'Test')).join('\n');
+      if (!confirm('Vérifiez les fiches avant importation :\n\n' + summary + '\n\nLes notes déjà présentes seront remplacées uniquement pour les cellules renseignées. Continuer ?')) return;
+      let saved = 0;
+      for (const item of parsed) {
+        const m = item.meta;
+        const path = getCotationV2AssessmentPath(m.className,m.subject,String(m.trimester),m.type,m.assessmentId);
+        const updates = {};
+        item.records.forEach(record => Object.entries(record.scores).forEach(([sub,score]) => {
+          updates['entries/' + record.studentId + '/' + sub] = {score:Number(score),savedAt:Date.now(),savedBy:getCurrentTeacherUid(),importedFrom:item.fileName};
+          saved++;
+        }));
+        updates.label = m.assessmentLabel;
+        updates.class = m.className; updates.subject = m.subject; updates.trimester = String(m.trimester);
+        updates.type = m.type; updates.teacherId = getCurrentTeacherUid();
+        updates.teacherName = currentTeacher?.name || '';
+        updates.branch = getCurrentTeacherBranchNormalized();
+        updates.maxScore = m.type === 'EX' ? getCotationSubjectSchoolMax(m.subject) : 100;
+        updates.subjectMaxScore = getCotationSubjectSchoolMax(m.subject);
+        updates.exerciseConfig = Object.fromEntries(m.subBranches.map((sb,i)=>[normalizeSubjectKey(sb),Number(m.maxes[i])]));
+        updates.updatedAt = Date.now();
+        await db.ref(path).update(updates);
+      }
+      cotImportFiles = [];
+      renderCotImportFileList();
+      const input = document.getElementById('cotImportFileInput'); if (input) input.value = '';
+      await loadCotationAssessments();
+      await loadAndRenderCotationTable();
+      if (feedback) { feedback.style.color='#15803d'; feedback.textContent='Importation réussie : ' + saved + ' note(s) enregistrée(s) dans Firebase.'; }
+      toast(saved + ' note(s) importée(s) avec succès.', 'ok');
+    } catch (e) {
+      if (feedback) { feedback.style.color='#b91c1c'; feedback.textContent=e.message || 'Erreur pendant l’importation.'; }
+      toast(e.message || 'Importation impossible.', 'err');
+    } finally {
+      if (button) { button.disabled = !cotImportFiles.length; button.innerHTML = '<i class="fas fa-upload"></i> Importer les fiches sélectionnées'; }
+    }
+  }
+  /* ===== Fin import / export cotation ===== */
+
   </script>
   </body>
   </html>
