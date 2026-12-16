@@ -1,0 +1,6 @@
+﻿const fs=require('fs');const f='secretary.html';let s=fs.readFileSync(f,'utf8');
+function exact(a,b,label){const n=s.split(a).length-1;if(n!==1)throw Error(label+' matches '+n);s=s.replace(a,b);console.log('OK',label)}
+exact('                <div class="col-md-6 mb-3">\r\n                  <label for="teacherBulletinType">Type de bulletin</label>\r\n                  <select class="form-select" id="teacherBulletinType"><option value="lower">Lower Level</option><option value="upper">Upper Level (P4, P5, P6)</option></select>\r\n                  <small class="form-text text-muted">Détermine les matières et les barèmes dans le portail enseignant.</small>\r\n                </div>\r\n','', 'remove misplaced teacher form field');
+exact("        const bulletinType = String(teacher.bulletinType || teacher.reportCardType || '').toLowerCase();\r\n        document.getElementById('teacherBulletinType').value = bulletinType === 'upper' || bulletinType === 'upper_level' ? 'upper' : 'lower';\r\n",'', 'remove misplaced edit logic');
+exact("          bulletinType: document.getElementById('teacherBulletinType').value === 'upper' ? 'upper' : 'lower',\r\n          reportCardType: document.getElementById('teacherBulletinType').value === 'upper' ? 'upper' : 'lower',\r\n",'', 'remove misplaced teacher save fields');
+fs.writeFileSync(f,s,'utf8');

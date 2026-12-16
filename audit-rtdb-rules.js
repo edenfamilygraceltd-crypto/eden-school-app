@@ -1,0 +1,3 @@
+const fs=require('fs');const root=JSON.parse(fs.readFileSync('database.rules.json','utf8')).rules;
+function walk(node,path='') { if(!node||typeof node!=='object')return; for(const key of ['.read','.write']) if(typeof node[key]==='string') console.log(path||'/',key,node[key].slice(0,220).replace(/\s+/g,' ')+(node[key].length>220?' …':'')); for(const [k,v] of Object.entries(node)) if(!k.startsWith('.')) walk(v,path+'/'+k); }
+walk(root);

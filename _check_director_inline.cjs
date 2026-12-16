@@ -1,0 +1,1 @@
+﻿const fs=require('fs');const h=fs.readFileSync('director.html','utf8');const re=/<script\b([^>]*)>([\s\S]*?)<\/script>/gi;let m,i=0;for(;m=re.exec(h);){if(/\bsrc\s*=/.test(m[1])||/application\/ld\+json/i.test(m[1])||!m[2].trim())continue;const f=`_director_inline_${i++}.js`;fs.writeFileSync(f,m[2]);}console.log('JavaScript inline scripts:',i);

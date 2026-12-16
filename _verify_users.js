@@ -1,0 +1,1 @@
+﻿const fs=require('fs'),s=fs.readFileSync('secretary.html','utf8');const re=/<script\b([^>]*)>([\s\S]*?)<\/script>/gi;let m,i=0;while((m=re.exec(s))){if(/\bsrc\s*=/.test(m[1])||/application\/ld\+json/i.test(m[1]))continue;fs.writeFileSync('.verify_secretary_'+i+'.js',m[2].replace(/^\s*<!\[CDATA\[/,'').replace(/\]\]>\s*$/,''),'utf8');i++;}console.log('script blocks',i);

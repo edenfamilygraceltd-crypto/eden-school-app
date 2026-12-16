@@ -1,0 +1,2 @@
+﻿const fs=require('fs');
+for(const f of ['bulletin_primaire.html','secretary.html']){const s=fs.readFileSync(f,'utf8');const re=/<script\b([^>]*)>([\s\S]*?)<\/script>/gi;let m,i=0;while((m=re.exec(s))){if(/\bsrc\s*=/.test(m[1]))continue;const body=m[2].replace(/^\s*<!\[CDATA\[/,'').replace(/\]\]>\s*$/,'');const out=`.tmp_${f.replace('.html','')}_${i++}.js`;fs.writeFileSync(out,body,'utf8');}console.log(f,'inline scripts',i);}

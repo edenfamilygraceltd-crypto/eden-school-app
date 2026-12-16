@@ -1,0 +1,1 @@
+const fs=require('fs'),path='bulletin_primaire.html';let s=fs.readFileSync(path,'utf8');s=s.replace("name.trim().split(/\\\\s+/)","name.trim().split(' ').filter(Boolean)");fs.writeFileSync(path,s,'utf8');console.log('Name splitting fixed');

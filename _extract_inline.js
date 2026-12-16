@@ -1,0 +1,1 @@
+const fs=require('fs'); const h=fs.readFileSync('bulletin_primaire.html','utf8'); const re=/<script\\b([^>]*)>([\\s\\S]*?)<\\/script\\s*>/gi; let m,i=0; while((m=re.exec(h))){if(/\\bsrc\\s*=/.test(m[1])||/application\\/ld\\+json/.test(m[1]))continue;fs.writeFileSync('_inline_'+i+'.js',m[2]);console.log('_inline_'+i+'.js',m[2].length);i++;}

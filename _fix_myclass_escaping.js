@@ -1,0 +1,18 @@
+const fs=require('fs'),p=String.raw`C:\\Users\\hp-14dq1037wm\\Documents\\directeur portaille\\bulletin_primaire.html`;
+let s=fs.readFileSync(p,'utf8'),bs=String.fromCharCode(92);
+const r0=s.indexOf('  tbody.innerHTML=rows.map(s=>{',s.indexOf('function renderMyClass(){'));
+const r1=s.indexOf("  document.getElementById('myclass-count')",r0);
+let r=s.slice(r0,r1);
+const mk=(fn)=>'onclick="'+fn+'(&quot;'+"'+escapeJs(id)+'"+'&quot;)"';
+r=r.replace(/onclick="editMyClassStudent\([^"]+\)"/,mk('editMyClassStudent'));
+r=r.replace(/onclick="transferMyClassStudent\([^"]+\)"/,mk('transferMyClassStudent'));
+r=r.replace(/onclick="selectMyClassStudent\([^"]+\)"/,mk('selectMyClassStudent'));
+s=s.slice(0,r0)+r+s.slice(r1);
+const e0=s.indexOf('async function editMyClassStudent(studentId){'),e1=s.indexOf('function selectMyClassStudent(studentId){',e0);
+let e=s.slice(e0,e1);e=e.replace('/'+bs.repeat(4)+'s+/','/'+bs+'s+/');s=s.slice(0,e0)+e+s.slice(e1);
+const t0=s.indexOf('async function transferMyClassStudent(studentId){'),t1=s.indexOf('function exportMyClassPDF(){',t0);
+let t=s.slice(t0,t1);t=t.replaceAll(bs.repeat(4)+'n',bs+'n');s=s.slice(0,t0)+t+s.slice(t1);
+const p0=s.indexOf('function exportMyClassPDF(){'),p1=s.indexOf('// ===== PROFILE =====',p0);
+let pdf=s.slice(p0,p1);pdf=pdf.replace('<script>window.onload=()=>setTimeout(()=>window.print(),300)<'+bs.repeat(4)+'/script>','<script>window.onload=()=>setTimeout(()=>window.print(),300)<'+bs+'/script>');
+s=s.slice(0,p0)+pdf+s.slice(p1);
+fs.writeFileSync(p,s,'utf8');console.log('Escaping corrected');

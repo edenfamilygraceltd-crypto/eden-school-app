@@ -2617,42 +2617,10 @@ async function saveAnnualBulletins(selectedStudentId) {
 }
 
 // ===== PRINT =====
-function mergeSavedAnnualScores(data, savedScores) {
-  const savedRows = new Map((Array.isArray(savedScores) ? savedScores : [])
-    .map(row => [String(row.subject || '').trim().toLowerCase(), row]));
-  const totalFor = term => roundDecimal((Number(term?.test) || 0) + (Number(term?.ex) || 0));
-
-  data.rows = data.rows.map(row => {
-    const saved = savedRows.get(String(row.subject || '').trim().toLowerCase()) || {};
-    const t1 = saved.t1 || row.t1 || { test: 0, ex: 0 };
-    const t2 = saved.t2 || row.t2 || { test: 0, ex: 0 };
-    const t3 = row.t3 || { test: 0, ex: 0 };
-    const maxPerTerm = (Number(row.maxTest) || 0) + (Number(row.maxEx) || 0);
-    const annualTotal = roundDecimal(totalFor(t1) + totalFor(t2) + totalFor(t3));
-    const annualMax = maxPerTerm * 3;
-
-    return {
-      ...row,
-      t1: { ...t1, total: totalFor(t1) },
-      t2: { ...t2, total: totalFor(t2) },
-      t3: { ...t3, total: totalFor(t3) },
-      annualMax,
-      annualTotal,
-      annualPct: annualMax ? formatDecimal(annualTotal / annualMax * 100) : '0.0'
-    };
-  });
-  data.tri = [1, 2, 3].map(term => roundDecimal(data.rows.reduce((sum, row) => sum + row[`t${term}`].total, 0)));
-  data.totalAnnual = roundDecimal(data.tri.reduce((sum, total) => sum + total, 0));
-  data.annualPct = ANNUAL_MAX_GRAND ? formatDecimal(data.totalAnnual / ANNUAL_MAX_GRAND * 100) : '0.0';
-  data.maxGrand = ANNUAL_MAX_GRAND;
-  return data;
-}
-
 async function previewAndPrint(){
   const name=document.getElementById('student-name-input').value.trim();
   if(!name){toast('Nom élève manquant','error');return;}
   const data=collectScores();
-  let savedScores=[];
   // Try to fetch existing bulletin to get trimester places
   let trim1Place=null, trim2Place=null, trim3Place=null;
   try{
@@ -2662,14 +2630,12 @@ async function previewAndPrint(){
       const snap = await db.ref(primaryBulletinPath(className,studentId,selectedStudent)).once('value');
       if(snap.exists()){
         const b = snap.val();
-        savedScores=Array.isArray(b.scores)?b.scores:[];
         trim1Place = b.trim1Place || null;
         trim2Place = b.trim2Place || null;
         trim3Place = b.trim3Place || null;
       }
     }
   }catch(e){console.warn('Impossible de charger les places de trimestre pour l'+'aperçu',e)}
-  if(currentTrim===3)mergeSavedAnnualScores(data,savedScores);
 
   document.getElementById('print-area').innerHTML=buildBulletinHtml({
     studentName:name,
@@ -2742,7 +2708,7 @@ function buildBulletinHtml(b) {
   const teacherVisible = primaryTeacherNameVisible(b);
   const bulletinTrim = String(b.trimester ?? b.trimestre ?? (isAnnualMode ? 'annuel' : currentTrim || 'annuel'));
   const examTrim = Number(bulletinTrim);
-  const examUsesAnnualTotals = bulletinTrim.toLowerCase().includes('annu') || examTrim === 3 || (examTrim !== 1 && examTrim !== 2);
+  const examUsesAnnualTotals = bulletinTrim.toLowerCase().includes('annu') || ![1, 2, 3].includes(examTrim);
 
   // Icônes pédagogiques pour la colonne Matières, comme sur le modèle visuel fourni.
   const subjectIcon = (subject) => {
@@ -4310,7 +4276,8 @@ async function assignPlaces(){
   if(!rankedStudents.length){toast('Aucun élève à classer','error');return;}
 
   const totalStudents = rankedStudents.length;
-  const selectedTrim = (document.getElementById('trimester-select') && document.getElementById('trimester-select').value) || 'annuel';
+  const trimesterSelect = document.getElementById('trimester-select');
+  const selectedTrim = (trimesterSelect && trimesterSelect.value) || 'annuel';
 
   rankedStudents.forEach(s => {
     s.percentage = roundBulletinDecimal(s.percentage);
@@ -4346,6 +4313,7 @@ async function assignPlaces(){
   });
 
   await db.ref().update(updates);
+  if(trimesterSelect)trimesterSelect.value=selectedTrim;
   await loadPalmares();
   toast('✅ Rangs appliqués et sauvegardés !','success');
 }

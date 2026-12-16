@@ -1,0 +1,1 @@
+const fs=require('fs');const p='C:/Users/graph/Documents/directeur portaille/secretary.html';let s=fs.readFileSync(p,'utf8');s=s.replaceAll("';\\n        const selectedClassName", "';\n        const selectedClassName");fs.writeFileSync(p,s,'utf8');console.log('SECOND_LINE_FIXED');

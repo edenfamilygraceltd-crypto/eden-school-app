@@ -22,7 +22,15 @@
       var ACTIVE_SCHOOL_YEAR_KEY = 'eden_active_school_year';
       let currentUser = null;
       let accountBranchConfig = '';
+      let accountSectionConfig = '';
       let studentsData = [];
+      // Copie intégrale des fiches Firebase avant les filtres d'affichage.
+      let allStudentsData = [];
+      let accountCanViewAllStudents = false;
+      let _studentsListenerRef = null;
+      let _studentsValueListener = null;
+      let _studentsLoadGeneration = 0;
+      let _studentsReconciledWithClassesUid = '';
       let teachersData = [];
       let assignmentsData = [];
       let testsData = [];
@@ -50,6 +58,9 @@
       let selectedClassName = null;
       let currentDetailTeacherId = null;
       let selectedClassStudentIds = [];
+      const secretaryStudentSelection = new Set();
+      let secretaryStudentBulkMode = '';
+      let secretaryStudentBulkBusy = false;
       let currentSelectedTeacherForAssignment = null;
       let selectedBranchConfig = normalizeKey(localStorage.getItem('secretaryBranchConfig') || '');
       const branchConfigStorageKey = 'secretaryBranchConfig';
@@ -136,7 +147,8 @@
 
       // Chargement des données
       function loadAllData() {
-        loadStudents(currentUser?.uid);
+        // Les élèves sont chargés une seule fois après réception des classes Firebase,
+        // pour éviter de traiter toute la base des élèves deux fois au démarrage.
         loadAssignments();
         loadTests();
         loadExams();
@@ -150,7 +162,8 @@
       }
 
       function loadSections() {
-        if (!database) return;
+        if (!database || window.__secretarySectionsListenerAttached) return;
+        window.__secretarySectionsListenerAttached = true;
         database.ref('sections').on('value', (snapshot) => {
           sectionsData = [];
           snapshot.forEach(child => {
@@ -167,18 +180,31 @@
       async function loadSecretaryAccountBranch() {
         try {
           if (!currentUser?.uid || !database) {
-            accountBranchConfig=''; selectedBranchConfig=normalizeKey(localStorage.getItem(branchConfigStorageKey)||''); enforceSecretaryBranchLock(); return;
+            accountBranchConfig=''; accountSectionConfig=''; selectedBranchConfig=secretaryNormalizeBranch(localStorage.getItem(branchConfigStorageKey)||''); enforceSecretaryBranchLock(); return;
           }
           const snap=await database.ref('users/'+currentUser.uid).once('value');
           const u=snap.val()||{};
-          accountBranchConfig=normalizeKey(u.branch||u.branche||u.branchName||u.schoolBranch||u.school_branch||'');
-          if(accountBranchConfig){ selectedBranchConfig=accountBranchConfig; localStorage.setItem(branchConfigStorageKey,accountBranchConfig); }
-          else selectedBranchConfig=normalizeKey(localStorage.getItem(branchConfigStorageKey)||'');
+          // Use the authenticated account's own branch; never inherit another account's browser selection.
+          accountSectionConfig=secretaryNormalizeStudentSection(u.section||u.sectionName||u.schoolSection||u.branchSection||u.branch||u.branche||'');
+          accountBranchConfig=secretaryNormalizeBranch(u.branchConfig||u.branch||u.branche||u.branchName||u.schoolBranch||u.school_branch||'');
+          selectedBranchConfig=accountBranchConfig;
+          if(accountBranchConfig) localStorage.setItem(branchConfigStorageKey,accountBranchConfig);
+          else localStorage.removeItem(branchConfigStorageKey);
           enforceSecretaryBranchLock();
-        } catch(e) { console.warn('Cannot load account branch:',e); accountBranchConfig=''; selectedBranchConfig=normalizeKey(localStorage.getItem(branchConfigStorageKey)||''); }
+        } catch(e) { console.warn('Cannot load account branch:',e); accountBranchConfig=''; accountSectionConfig=''; selectedBranchConfig=''; localStorage.removeItem(branchConfigStorageKey); }
       }
 
-      function getSecretaryLockedBranch() { return normalizeKey(accountBranchConfig || selectedBranchConfig || ''); }
+      function getSecretaryLockedBranch() { return accountCanViewAllStudents ? '' : secretaryNormalizeBranch(accountBranchConfig || selectedBranchConfig || ''); }
+      function getSecretaryLockedStudentSection() { return accountCanViewAllStudents ? '' : secretaryNormalizeStudentSection(accountSectionConfig || ''); }
+      function secretaryRoleCanViewAllStudents(role) {
+        const normalizedRole = String(role || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+        return ['director', 'directrice', 'admin', 'administrator', 'schooladmin', 'schooladministrator', 'headteacher', 'headmistress', 'dos']
+          .includes(normalizedRole);
+      }
+      function secretaryRoleIsBranchScoped(role) {
+        const normalizedRole = String(role || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+        return normalizedRole.includes('secretary') || normalizedRole.includes('secretaire') || normalizedRole.includes('secretariat');
+      }
       function enforceSecretaryBranchLock() {
         const branch=getSecretaryLockedBranch();
         const ids=['profileBranchConfig','branchFilter','classStudentsBranchFilter','studentBranch','teacherBranch','classBranch','uploadPhotoBranche','uploadPhotoBrancheLinkMode','uploadVideoBrancheLinkMode'];
@@ -205,12 +231,556 @@
           onHistoryBranchChange();
         }
         
-        // Apply the branch filter to all sections
+        // Le verrou de branche est réservé aux comptes réellement affectés à une branche.
+        // Pour un directeur/administrateur, le filtre doit rester libre et pouvoir afficher tout.
         applyBranchConfig();
       }
 
+      function secretaryStudentClassReferences(student) {
+        const classRecords = (Array.isArray(allClassesData) && allClassesData.length)
+          ? allClassesData
+          : (Array.isArray(classesData) ? classesData : []);
+        const values = [];
+        const add = value => {
+          if (Array.isArray(value)) { value.forEach(add); return; }
+          if (value && typeof value === 'object') {
+            ['name','className','class','classe','id','classId'].forEach(key => add(value[key]));
+            return;
+          }
+          String(value ?? '').split(',').map(part => part.trim()).filter(Boolean).forEach(part => {
+            if (!values.some(existing => normalizeKey(existing) === normalizeKey(part))) values.push(part);
+          });
+        };
+
+        // Une fiche élève ne doit appartenir qu'à UNE classe active.
+        // Les anciens fichiers peuvent conserver une ancienne classe dans className,
+        // classroom, assignedClass ou classId après une promotion. Ne jamais additionner
+        // ces alias historiques quand un champ canonique est renseigné.
+        function addToList(value, target) {
+          if (Array.isArray(value)) { value.forEach(item => addToList(item, target)); return; }
+          if (value && typeof value === 'object') {
+            ['name','className','class','classe','id','classId'].forEach(key => addToList(value[key], target));
+            return;
+          }
+          String(value ?? '').split(',').map(part => part.trim()).filter(Boolean).forEach(part => {
+            if (!target.some(existing => normalizeKey(existing) === normalizeKey(part))) target.push(part);
+          });
+        }
+        // Le champ canonique "class" est prioritaire; ne fusionner les alias que si vide.
+        const canonicalSource = student?.class || student?.classe || student?.classes;
+        if (canonicalSource !== undefined && canonicalSource !== null && String(canonicalSource).trim() !== '') {
+          addToList(canonicalSource, values);
+        } else {
+          ['className','class_name','classroom','assignedClass','assignedClasses','classAssigned','classeAffectee','classeAffectée','classeDemandee']
+            .forEach(key => add(student?.[key]));
+          if (!values.length) {
+            ['classId','classID','classeId','classeID'].forEach(key => add(student?.[key]));
+          }
+        }
+
+        return values.map(value => {
+          const byId = classRecords.filter(record =>
+            [record.id,record.classId].some(id => id && normalizeKey(id) === normalizeKey(value))
+          );
+          const records = byId.length ? byId : classRecords.filter(record =>
+            normalizeKey(record.name || record.className || record.class || record.classe || '') === normalizeKey(value)
+          );
+          return { value, records, explicitId: byId.length > 0 };
+        });
+      }
+
+      // Écrit tous les alias de classe à partir d'une source canonique.
+      // Utiliser ce helper dans chaque flux qui change l'affectation d'un élève.
+      function secretaryAddCanonicalClassUpdates(updates, studentId, className, branchName, schoolYear) {
+        const sid = String(studentId || '').trim();
+        const name = String(className || '').trim();
+        if (!sid || !name) throw new Error('Identifiant élève et classe obligatoires pour synchroniser l’affectation.');
+        const branch = secretaryNormalizeBranch(branchName || '');
+        const records = (Array.isArray(classesData) ? classesData : []).concat(
+          (Array.isArray(allClassesData) ? allClassesData : []).filter(x => !(classesData || []).some(c => c.id === x.id))
+        );
+        const target = records.find(record =>
+          normalizeKey(record.name || record.className || record.class || record.classe || '') === normalizeKey(name) &&
+          (!branch || secretaryNormalizeBranch(record.branch || record.branche || record.branchName || record.schoolBranch || '') === branch)
+        );
+        const classId = target ? (target.id || target.classId || name) : name;
+        [
+          'class','classe','classes','className','class_name','classroom','classAssigned','assignedClass',
+          'assignedClasses','classeAffectee','classeAffectée','classeDemandee'
+        ].forEach(field => {
+          updates['students/' + sid + '/' + field] =
+            (field === 'classes' || field === 'assignedClasses') ? [name] : name;
+        });
+        ['classId','classID','classeId','classeID'].forEach(field => {
+          updates['students/' + sid + '/' + field] = classId;
+        });
+        if (branch) {
+          ['branch','branche','branchName','schoolBranch'].forEach(field => {
+            updates['students/' + sid + '/' + field] = branch;
+          });
+        }
+        if (schoolYear) {
+          ['academicYear','anneeAcademique','schoolYear','year'].forEach(field => {
+            updates['students/' + sid + '/' + field] = schoolYear;
+          });
+        }
+        updates['students/' + sid + '/updatedAt'] = new Date().toISOString();
+      }
+
+      function secretaryNormalizeStudentSection(value) {
+        const token = normalizeKey(value).replace(/[_-]+/g, ' ');
+        if (/\b(creche|crèche|nursery)\b/.test(token)) return 'creche';
+        if (/\b(maternelle|preschool|kindergarten)\b/.test(token)) return 'maternelle';
+        if (/\b(primaire|primary|elementary)\b/.test(token)) return 'primaire';
+        return '';
+      }
+
+      function secretarySectionForClassRecord(record) {
+        const section = secretaryNormalizeStudentSection(
+          record?.level || record?.levelName || record?.section || record?.sectionName || record?.schoolSection || record?.branch || record?.branche || ''
+        );
+        if (section) return section;
+        const className = String(record?.name || record?.className || record?.class || record?.classe || '').trim();
+        if (/^N\d/i.test(className)) return 'maternelle';
+        if (/^P\d/i.test(className)) return 'primaire';
+        return '';
+      }
+
+      function secretarySectionForStudent(student) {
+        const sectionRecords = Array.isArray(sectionsData) ? sectionsData : [];
+        const classReferences = secretaryStudentClassReferences(student);
+        const classRecords = classReferences.flatMap(reference => reference.records);
+        const rawSection = student?.section || student?.sectionName || student?.schoolSection || student?.niveauScolaire || '';
+        const matchingSection = sectionRecords.find(section =>
+          [section.id, section.name, section.section, section.sectionName]
+            .some(value => value && normalizeKey(value) === normalizeKey(rawSection))
+        );
+        const candidates = [
+          rawSection,
+          matchingSection?.name,
+          matchingSection?.section,
+          matchingSection?.sectionName,
+          student?.branch,
+          student?.branche,
+          student?.branchName,
+          student?.schoolBranch
+        ];
+        for (const value of candidates) {
+          const section = secretaryNormalizeStudentSection(value);
+          if (section) return section;
+        }
+
+        for (const record of classRecords) {
+          const section = secretarySectionForClassRecord(record);
+          if (section) return section;
+        }
+        return '';
+      }
+
+      function secretaryStudentBranch(student) {
+        const classRecords = (Array.isArray(allClassesData) && allClassesData.length)
+          ? allClassesData
+          : (Array.isArray(classesData) ? classesData : []);
+        const rawBranch = student?.branch || student?.branche || student?.branchName ||
+          student?.schoolBranch || student?.school_branch || student?.branchId || '';
+        const rawKey = normalizeKey(rawBranch);
+        const knownBranch = secretaryNormalizeBranch(rawBranch);
+
+        // Certains anciens dossiers stockent par erreur le nom ou l'ID de la classe
+        // dans le champ branch. Ne pas traiter "N1A" ou un ID de classe comme une branche.
+        const branchAliases = new Set(['kacyiru', 'gisozi', 'kimisagara']);
+        if (rawBranch && branchAliases.has(knownBranch)) return knownBranch;
+
+        if (rawBranch) {
+          const sectionRecord = (Array.isArray(sectionsData) ? sectionsData : []).find(record =>
+            [record.id, record.name, record.section, record.sectionName]
+              .some(value => value && normalizeKey(value) === rawKey)
+          );
+          const sectionBranch = sectionRecord?.branch || sectionRecord?.branche || sectionRecord?.branchName || sectionRecord?.schoolBranch;
+          if (sectionBranch) return secretaryNormalizeBranch(sectionBranch);
+
+          // Résoudre le champ branch contre l'ID ET le nom de la classe.
+          const classRecord = classRecords.find(record =>
+            [record.id, record.classId, record.name, record.className, record.class, record.classe]
+              .some(value => value && normalizeKey(value) === rawKey)
+          );
+          const classBranch = classRecord?.branch || classRecord?.branche || classRecord?.branchName || classRecord?.schoolBranch;
+          if (classBranch) return secretaryNormalizeBranch(classBranch);
+        }
+
+        const references = secretaryStudentClassReferences(student);
+        const explicitBranches = new Set();
+        references.filter(reference => reference.explicitId).forEach(reference => reference.records.forEach(record => {
+          const branch = secretaryNormalizeBranch(record.branch || record.branche || record.branchName || record.schoolBranch || '');
+          if (branch) explicitBranches.add(branch);
+        }));
+        if (explicitBranches.size === 1) return [...explicitBranches][0];
+        if (explicitBranches.size > 1) return '';
+
+        const branches = new Set();
+        references.forEach(reference => reference.records.forEach(record => {
+          const branch = secretaryNormalizeBranch(record.branch || record.branche || record.branchName || record.schoolBranch || '');
+          if (branch) branches.add(branch);
+        }));
+        if (branches.size === 1) return [...branches][0];
+        if (branches.size > 1) return '';
+
+        // Dernier recours : garder une vraie valeur de branche explicite inconnue
+        // (ex. une nouvelle branche), mais ne jamais retourner un nom de classe connu.
+        if (rawBranch) {
+          const isClassValue = classRecords.some(record =>
+            [record.id, record.classId, record.name, record.className, record.class, record.classe]
+              .some(value => value && normalizeKey(value) === rawKey)
+          );
+          if (!isClassValue) return knownBranch;
+        }
+        return '';
+      }
+
+      function secretaryStudentClassNames(student) {
+        const names = [];
+        secretaryStudentClassReferences(student).forEach(reference => {
+          const name = reference.records[0]
+            ? (reference.records[0].name || reference.records[0].className || reference.records[0].class || reference.records[0].classe || reference.value)
+            : reference.value;
+          if (!names.some(existing => normalizeKey(existing) === normalizeKey(name))) names.push(String(name).trim());
+        });
+        return names.filter(Boolean);
+      }
+
+      function secretaryStudentMatchesClass(student, className, branchName) {
+        const selectedValue = String(className ?? '').trim();
+        const targetName = normalizeKey(selectedValue);
+        if (!targetName) return false;
+        const classRecords = (Array.isArray(allClassesData) && allClassesData.length) ? allClassesData : (Array.isArray(classesData) ? classesData : []);
+        const matchingTargets = classRecords.filter(record => {
+          const recordId = String(record.id || record.classId || '').trim();
+          const recordName = normalizeKey(record.name || record.className || record.class || record.classe || '');
+          return normalizeKey(recordId) === targetName || recordName === targetName;
+        });
+        if (!matchingTargets.length) return false;
+        const targetIds = new Set(matchingTargets.flatMap(record => [record.id, record.classId].filter(Boolean).map(String)));
+        const targetBranches = new Set(matchingTargets.map(record =>
+          secretaryNormalizeBranch(record.branch || record.branche || record.branchName || record.schoolBranch || '')
+        ).filter(Boolean));
+        const requestedBranch = secretaryNormalizeBranch(branchName || '');
+        const effectiveBranches = requestedBranch ? new Set([requestedBranch]) : targetBranches;
+        const studentBranch = secretaryStudentBranch(student);
+        const references = secretaryStudentClassReferences(student);
+        return references.some(reference => {
+          if (reference.explicitId) {
+            return reference.records.some(record => {
+              const sameId = [record.id, record.classId].some(id => id && targetIds.has(String(id)));
+              if (!sameId) return false;
+              const recordBranch = secretaryNormalizeBranch(record.branch || record.branche || record.branchName || record.schoolBranch || '');
+              if (effectiveBranches.size && recordBranch && !effectiveBranches.has(recordBranch)) return false;
+              if (studentBranch && effectiveBranches.size && !effectiveBranches.has(studentBranch)) return false;
+              return true;
+            });
+          }
+          const refName = normalizeKey(reference.value);
+          const targetNames = new Set(matchingTargets.map(record =>
+            normalizeKey(record.name || record.className || record.class || record.classe || '')
+          ));
+          if (!targetNames.has(refName)) return false;
+          const sameNameTargets = classRecords.filter(record =>
+            normalizeKey(record.name || record.className || record.class || record.classe || '') === refName
+          );
+          const branchesForName = new Set(sameNameTargets.map(record =>
+            secretaryNormalizeBranch(record.branch || record.branche || record.branchName || record.schoolBranch || '')
+          ).filter(Boolean));
+          if (studentBranch) {
+            if (effectiveBranches.size && !effectiveBranches.has(studentBranch)) return false;
+            return !branchesForName.size || branchesForName.has(studentBranch);
+          }
+          if (branchesForName.size > 1) return false;
+          if (effectiveBranches.size && branchesForName.size === 1) return effectiveBranches.has([...branchesForName][0]);
+          return true;
+        });
+      }
+
+      async function repairSecretaryClassAliasesFromCanonical() {
+        if (!database) return showNotification('Firebase n’est pas initialisé.', 'danger');
+        if (!confirm(
+          'CORRIGER LES ALIAS DE CLASSE CONTRADICTOIRES ?\n\n' +
+          'Le système utilisera le champ canonique « class » (ou, s’il est vide, « classe/classes ») uniquement pour les fiches de l’année active ou sans année. ' +
+          'Il synchronisera className, classroom, assignedClass, classId, la branche et les champs d’année active. ' +
+          'Aucun élève ne sera supprimé et aucune inscription historique ne sera modifiée. Les fiches ambiguës seront ignorées.\n\nContinuer ?'
+        )) return;
+        try {
+          const [studentsSnapshot, classesSnapshot] = await Promise.all([
+            database.ref('students').once('value'),
+            database.ref('classes').once('value')
+          ]);
+          const allStudents = [];
+          studentsSnapshot.forEach(child => allStudents.push({ id: child.key, ...(child.val() || {}) }));
+          const classRecords = [];
+          classesSnapshot.forEach(child => classRecords.push({ id: child.key, ...(child.val() || {}) }));
+          const activeYear = normalizeSecretarySchoolYear(getActiveSecretarySchoolYear());
+          const classNameFor = value => {
+            if (value === undefined || value === null || value === '') return '';
+            if (Array.isArray(value)) return value.map(classNameFor).filter(Boolean).join(', ');
+            if (typeof value === 'object') return classNameFor(value.name || value.className || value.class || value.classe || value.id || value.classId || '');
+            const raw = String(value).trim();
+            const byId = classRecords.find(c => [c.id, c.classId].some(id => id && normalizeKey(id) === normalizeKey(raw)));
+            if (byId) return String(byId.name || byId.className || byId.class || byId.classe || raw).trim();
+            const byName = classRecords.find(c => normalizeKey(c.name || c.className || c.class || c.classe || '') === normalizeKey(raw));
+            return byName ? String(byName.name || byName.className || byName.class || byName.classe || raw).trim() : raw;
+          };
+          const aliasFields = ['class','classe','classes','className','class_name','classroom','classAssigned','assignedClass','assignedClasses','classeAffectee','classeAffectée','classeDemandee','classId','classID','classeId','classeID'];
+          const updates = {};
+          const repairedIds = new Set();
+          let skippedAmbiguous = 0;
+          allStudents.forEach(student => {
+            const year = normalizeSecretarySchoolYear(student.academicYear || student.anneeAcademique || student.schoolYear || student.year || '');
+            const canonicalRaw = student.class || student.classe || student.classes || '';
+            const canonicalName = classNameFor(canonicalRaw);
+            if (!canonicalName || canonicalName.includes(',')) { skippedAmbiguous++; return; }
+            const branch = secretaryNormalizeBranch(student.branch || student.branche || student.branchName || student.schoolBranch || '');
+            let candidates = classRecords.filter(c =>
+              normalizeKey(c.name || c.className || c.class || c.classe || '') === normalizeKey(canonicalName)
+            );
+            const activeYearCandidates = candidates.filter(c =>
+              normalizeSecretarySchoolYear(c.academicYear || c.anneeAcademique || c.schoolYear || c.year || '') === activeYear
+            );
+            candidates = activeYearCandidates.length ? activeYearCandidates : candidates.filter(c =>
+              !normalizeSecretarySchoolYear(c.academicYear || c.anneeAcademique || c.schoolYear || c.year || '')
+            );
+            // Utiliser la branche comme désambiguïsation si elle correspond à une classe.
+            // Si elle ne correspond à aucune classe de ce nom, une classe unique permet de
+            // corriger la branche périmée; plusieurs candidates restent ignorées par sécurité.
+            const branchCandidates = candidates.filter(c =>
+              branch && secretaryNormalizeBranch(c.branch || c.branche || c.branchName || c.schoolBranch || '') === branch
+            );
+            if (branchCandidates.length) candidates = branchCandidates;
+            if (candidates.length !== 1) { skippedAmbiguous++; return; }
+            const aliasNames = [...new Set(aliasFields.map(field => classNameFor(student[field])).filter(Boolean).map(normalizeKey))];
+            const aliasMismatch = aliasNames.some(name => name !== normalizeKey(canonicalName));
+            const target = candidates[0];
+            const targetBranch = secretaryNormalizeBranch(target.branch || target.branche || target.branchName || target.schoolBranch || '');
+            const branchMismatch = !!targetBranch && branch !== targetBranch;
+            const targetYear = normalizeSecretarySchoolYear(target.academicYear || target.anneeAcademique || target.schoolYear || target.year || '');
+            const legacyPromotionYearMismatch = !!year && year !== activeYear &&
+              String(student.promotionStatus || '').toUpperCase() === 'PROMOTED' &&
+              normalizeSecretarySchoolYear(student.lastPromotion?.year || '') === year &&
+              (!targetYear || targetYear === activeYear);
+            // Les autres dossiers d'anciennes années sont conservés. On ne répare l'année
+            // d'une promotion historique que si lastPromotion confirme l'année source et que
+            // la classe de destination existe bien dans l'année active.
+            if (year && year !== activeYear && !legacyPromotionYearMismatch) return;
+            const yearMissing = !year;
+            if (!aliasMismatch && !branchMismatch && !yearMissing && !legacyPromotionYearMismatch) return;
+            const canonicalClassId = target.id || target.classId || canonicalName;
+            aliasFields.forEach(field => {
+              const value = (field === 'classes' || field === 'assignedClasses') ? [canonicalName] :
+                (['classId','classID','classeId','classeID'].includes(field) ? canonicalClassId : canonicalName);
+              updates['students/' + student.id + '/' + field] = value;
+            });
+            if (targetBranch) {
+              ['branch','branche','branchName','schoolBranch'].forEach(field => {
+                updates['students/' + student.id + '/' + field] = targetBranch;
+              });
+            }
+            ['academicYear','anneeAcademique','schoolYear','year'].forEach(field => {
+              updates['students/' + student.id + '/' + field] = activeYear;
+            });
+            updates['students/' + student.id + '/updatedAt'] = new Date().toISOString();
+            repairedIds.add(student.id);
+          });
+          if (!repairedIds.size) {
+            showNotification('Aucun alias contradictoire corrigible trouvé. ' + skippedAmbiguous + ' fiche(s) ambiguë(s) ont été ignorées sans modification.', 'info', 7000);
+            return;
+          }
+          // Sauvegarder les fiches exactes avant la réparation; si la sauvegarde échoue,
+          // aucune modification de données n'est effectuée.
+          const backupRef = database.ref('secretaryDataIntegrityBackups/' + activeYear).push();
+          const beforeStudents = {};
+          allStudents.filter(student => repairedIds.has(student.id)).forEach(student => {
+            beforeStudents[student.id] = student;
+          });
+          await backupRef.set({
+            createdAt: new Date().toISOString(),
+            createdBy: currentUser?.email || currentUser?.uid || '',
+            activeYear,
+            reason: 'BACKUP_BEFORE_CLASS_ALIAS_REPAIR',
+            studentCount: repairedIds.size,
+            students: beforeStudents
+          });
+          await database.ref().update(updates);
+          showNotification(repairedIds.size + ' fiche(s) réparée(s). Sauvegarde de sécurité : ' + backupRef.key + '. ' + skippedAmbiguous + ' fiche(s) ambiguë(s) laissée(s) intacte(s). Relance de l’audit…', 'success', 8000);
+          const auditModal = document.getElementById('secretaryClassIntegrityAuditModal');
+          if (auditModal) bootstrap.Modal.getInstance(auditModal)?.hide();
+          auditModal?.remove();
+          document.body.classList.remove('modal-open');
+          document.querySelectorAll('.modal-backdrop').forEach(backdrop => backdrop.remove());
+          await runSecretaryClassIntegrityAudit();
+        } catch (error) {
+          console.error('repairSecretaryClassAliasesFromCanonical', error);
+          showNotification('Échec de la correction des alias : ' + (error.message || error), 'danger');
+        }
+      }
+
+      async function runSecretaryClassIntegrityAudit(button) {
+        if (!database) {
+          showNotification('Firebase n’est pas initialisé.', 'danger');
+          return;
+        }
+        const originalText = button?.innerHTML;
+        if (button) { button.disabled = true; button.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Audit en cours…'; }
+        try {
+          const [studentsSnapshot, classesSnapshot, enrollmentsSnapshot] = await Promise.all([
+            database.ref('students').once('value'),
+            database.ref('classes').once('value'),
+            database.ref('inscriptions-scolaires').once('value')
+          ]);
+          const classRecords = [];
+          classesSnapshot.forEach(child => classRecords.push({ id: child.key, ...(child.val() || {}) }));
+          const students = [];
+          studentsSnapshot.forEach(child => students.push({ id: child.key, ...(child.val() || {}) }));
+          const enrollments = [];
+          enrollmentsSnapshot.forEach(child => enrollments.push({ id: child.key, ...(child.val() || {}) }));
+          const activeYear = normalizeSecretarySchoolYear(getActiveSecretarySchoolYear());
+          const branchScope = secretaryNormalizeBranch(accountBranchConfig || '');
+          const classNameFor = value => {
+            if (value === undefined || value === null || value === '') return '';
+            if (Array.isArray(value)) return value.map(classNameFor).filter(Boolean).join(', ');
+            if (typeof value === 'object') return classNameFor(value.name || value.className || value.class || value.classe || value.id || value.classId || '');
+            const raw = String(value).trim();
+            const byId = classRecords.find(c => [c.id, c.classId].some(id => id && normalizeKey(id) === normalizeKey(raw)));
+            if (byId) return String(byId.name || byId.className || byId.class || byId.classe || raw).trim();
+            const byName = classRecords.find(c => normalizeKey(c.name || c.className || c.class || c.classe || '') === normalizeKey(raw));
+            return byName ? String(byName.name || byName.className || byName.class || byName.classe || raw).trim() : raw;
+          };
+          const yearOf = s => normalizeSecretarySchoolYear(s.academicYear || s.anneeAcademique || s.schoolYear || s.year || '');
+          const branchOf = s => {
+            const raw = secretaryNormalizeBranch(s.branch || s.branche || s.branchName || s.schoolBranch || '');
+            if (raw) return raw;
+            const canonical = classNameFor(s.class || s.classe || s.classes || '');
+            let matchingRecords = classRecords.filter(c =>
+              normalizeKey(c.name || c.className || c.class || c.classe || '') === normalizeKey(canonical) &&
+              (!yearOf(s) || !normalizeSecretarySchoolYear(c.academicYear || c.anneeAcademique || c.schoolYear || c.year || '') ||
+                normalizeSecretarySchoolYear(c.academicYear || c.anneeAcademique || c.schoolYear || c.year || '') === yearOf(s))
+            );
+            const yearMatches = matchingRecords.filter(c =>
+              normalizeSecretarySchoolYear(c.academicYear || c.anneeAcademique || c.schoolYear || c.year || '') === (yearOf(s) || activeYear)
+            );
+            matchingRecords = yearMatches.length ? yearMatches : matchingRecords.filter(c =>
+              !normalizeSecretarySchoolYear(c.academicYear || c.anneeAcademique || c.schoolYear || c.year || '')
+            );
+            return matchingRecords.length === 1
+              ? secretaryNormalizeBranch(matchingRecords[0].branch || matchingRecords[0].branche || matchingRecords[0].branchName || matchingRecords[0].schoolBranch || '')
+              : '';
+          };
+          const classAliasFields = ['class','classe','classes','className','class_name','classroom','classAssigned','assignedClass','assignedClasses','classeAffectee','classeAffectée','classeDemandee','classId','classID','classeId','classeID'];
+          const rows = [];
+          const branchCounts = new Map();
+          const classCounts = new Map();
+          let noYear = 0, otherYear = 0, noBranch = 0, noClass = 0;
+          let activeYearCount = 0, branchVisibleCount = 0;
+          students.forEach(s => {
+            const year = yearOf(s);
+            const branch = branchOf(s);
+            const canonical = classNameFor(s.class || s.classe || s.classes || '');
+            const aliasValues = classAliasFields.map(field => ({ field, value: classNameFor(s[field]) }))
+              .filter(x => x.value);
+            const distinctAliases = [...new Map(aliasValues.map(x => [normalizeKey(x.value), x.value])).values()];
+            const canonicalKey = normalizeKey(canonical);
+            const stale = distinctAliases.filter(value => normalizeKey(value) !== canonicalKey);
+            const active = !year || year === activeYear;
+            if (!year) noYear++;
+            if (year && year !== activeYear) otherYear++;
+            if (active) {
+              activeYearCount++;
+              if (!branch) noBranch++;
+              if (!canonical) noClass++;
+              const bKey = branch || 'BRANCHE NON RENSEIGNÉE';
+              branchCounts.set(bKey, (branchCounts.get(bKey) || 0) + 1);
+              if (branchScope ? branch === branchScope : true) branchVisibleCount++;
+              if (canonical) {
+                const key = (branch || 'SANS BRANCHE') + '|' + canonical;
+                classCounts.set(key, (classCounts.get(key) || 0) + 1);
+              }
+            }
+            let canonicalRecords = classRecords.filter(c =>
+              normalizeKey(c.name || c.className || c.class || c.classe || '') === canonicalKey
+            );
+            const activeCanonicalRecords = canonicalRecords.filter(c =>
+              normalizeSecretarySchoolYear(c.academicYear || c.anneeAcademique || c.schoolYear || c.year || '') === activeYear
+            );
+            canonicalRecords = activeCanonicalRecords.length ? activeCanonicalRecords : canonicalRecords.filter(c =>
+              !normalizeSecretarySchoolYear(c.academicYear || c.anneeAcademique || c.schoolYear || c.year || '')
+            );
+            const branchMatches = canonicalRecords.filter(c =>
+              branch && secretaryNormalizeBranch(c.branch || c.branche || c.branchName || c.schoolBranch || '') === branch
+            );
+            if (branchMatches.length) canonicalRecords = branchMatches;
+            const canonicalRecord = canonicalRecords.length === 1 ? canonicalRecords[0] : null;
+            const canonicalBranch = canonicalRecord ? secretaryNormalizeBranch(canonicalRecord.branch || canonicalRecord.branche || canonicalRecord.branchName || '') : '';
+            const issues = [];
+            if (stale.length > 0) issues.push('Alias de classe contradictoires');
+            if (!canonical) issues.push('Classe manquante');
+            else if (!canonicalRecord) issues.push('Classe absente de /classes');
+            if (!branch) issues.push('Branche manquante');
+            if (branch && canonicalBranch && branch !== canonicalBranch) issues.push('Branche différente de celle de la classe');
+            if (year && year !== activeYear) issues.push('Année différente de l’année active');
+            if (issues.length) rows.push({
+              id: s.id, name: s.name || [s.firstName || s.prenom || '', s.lastName || s.nom || ''].join(' ').trim() || '(sans nom)',
+              canonical: canonical || '—', aliases: distinctAliases.join(' / ') || '—',
+              branch: branch || '—', year: year || 'Non renseignée', issues: issues.join('; ')
+            });
+          });
+          const enrollmentKeys = new Map();
+          let activeEnrollments = 0, unlinkedEnrollments = 0, duplicateEnrollmentPairs = 0;
+          const studentIds = new Set(students.map(s => String(s.id)));
+          enrollments.forEach(e => {
+            const sid = String(e.studentId || e.studentUid || e.student_id || e.eleveId || e.eleve_id || '').trim();
+            const ey = normalizeSecretarySchoolYear(e.academicYear || e.anneeAcademique || e.schoolYear || e.anneeScolaire || e.year || e.annee || '');
+            if (ey && ey !== activeYear) return;
+            activeEnrollments++;
+            if (!sid || !studentIds.has(sid)) unlinkedEnrollments++;
+            if (sid) {
+              const key = sid + '|' + (ey || activeYear);
+              enrollmentKeys.set(key, (enrollmentKeys.get(key) || 0) + 1);
+            }
+          });
+          enrollmentKeys.forEach(count => { if (count > 1) duplicateEnrollmentPairs += count - 1; });
+          const esc = value => String(value == null ? '' : value).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');
+          const sortedBranches = [...branchCounts.entries()].sort((a,b) => a[0].localeCompare(b[0], 'fr'));
+          const sortedClasses = [...classCounts.entries()].sort((a,b) => a[0].localeCompare(b[0], 'fr'));
+          const issueRows = rows.slice().sort((a,b) => a.name.localeCompare(b.name, 'fr')).slice(0, 150);
+          document.getElementById('secretaryClassIntegrityAuditModal')?.remove();
+          const tableRows = issueRows.map(r => '<tr><td><strong>' + esc(r.name) + '</strong><br><small class="text-muted">' + esc(r.id) + '</small></td><td>' + esc(r.canonical) + '</td><td>' + esc(r.aliases) + '</td><td>' + esc(r.branch) + '</td><td>' + esc(r.year) + '</td><td><span class="text-danger">' + esc(r.issues) + '</span></td></tr>').join('');
+          const html = '<div class="modal fade" id="secretaryClassIntegrityAuditModal" tabindex="-1"><div class="modal-dialog modal-xl modal-dialog-scrollable"><div class="modal-content">' +
+            '<div class="modal-header bg-primary text-white"><div><h5 class="modal-title"><i class="bi bi-shield-check me-2"></i>Audit d’intégrité — élèves, classes et inscriptions</h5><small>Lecture seule : aucune donnée Firebase n’a été modifiée.</small></div><button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button></div>' +
+            '<div class="modal-body"><div class="row g-2 mb-3">' +
+            '<div class="col-md-3"><div class="border rounded p-2"><small>Fiches dans /students</small><h4>' + students.length + '</h4></div></div>' +
+            '<div class="col-md-3"><div class="border rounded p-2"><small>Année active (' + esc(activeYear) + ')</small><h4>' + activeYearCount + '</h4><small>dont sans année : ' + noYear + '</small></div></div>' +
+            '<div class="col-md-3"><div class="border rounded p-2"><small>Visibles selon branche du compte</small><h4>' + branchVisibleCount + '</h4><small>Portée : ' + esc(branchScope || 'toutes les branches') + '</small></div></div>' +
+            '<div class="col-md-3"><div class="border rounded p-2"><small>Fiches avec alertes</small><h4 class="' + (rows.length ? 'text-danger' : 'text-success') + '">' + rows.length + '</h4></div></div></div>' +
+            '<div class="alert alert-warning"><strong>Filtrage effectif :</strong> ' + students.length + ' fiches au total; ' + otherYear + ' hors année active; ' + noBranch + ' sans branche parmi les fiches actives; ' + noClass + ' sans classe; ' + activeEnrollments + ' inscriptions pour l’année active/sans année, dont ' + unlinkedEnrollments + ' non liées à une fiche et ' + duplicateEnrollmentPairs + ' inscriptions surnuméraires pour un même élève/année.</div>' +
+            '<h6>Effectifs par branche (année active ou sans année)</h6><div class="table-responsive mb-3"><table class="table table-sm"><thead><tr><th>Branche</th><th>Fiches</th></tr></thead><tbody>' + sortedBranches.map(x => '<tr><td>' + esc(x[0]) + '</td><td>' + x[1] + '</td></tr>').join('') + '</tbody></table></div>' +
+            '<h6>Effectifs par classe canonique</h6><div class="table-responsive mb-3" style="max-height:220px;overflow:auto"><table class="table table-sm"><thead><tr><th>Branche | Classe</th><th>Fiches</th></tr></thead><tbody>' + sortedClasses.map(x => '<tr><td>' + esc(x[0].replace('|',' | ')) + '</td><td>' + x[1] + '</td></tr>').join('') + '</tbody></table></div>' +
+            '<h6>Alertes de données (maximum 150 affichées)</h6><div class="table-responsive"><table class="table table-sm table-hover"><thead><tr><th>Élève / ID</th><th>Classe canonique</th><th>Alias trouvés</th><th>Branche</th><th>Année</th><th>Problème</th></tr></thead><tbody>' + (tableRows || '<tr><td colspan="6" class="text-success">Aucune anomalie détectée dans les champs contrôlés.</td></tr>') + '</tbody></table></div>' +
+            (rows.length > 150 ? '<div class="small text-muted">Affichage limité aux 150 premières alertes; le nombre total est ' + rows.length + '.</div>' : '') +
+            '</div><div class="modal-footer"><button type="button" class="btn btn-outline-warning" onclick="repairSecretaryClassAliasesFromCanonical()"><i class="bi bi-wrench-adjustable-circle me-1"></i> Corriger les alias sûrs</button><button class="btn btn-secondary" data-bs-dismiss="modal">Fermer</button></div></div></div></div>';
+          document.body.insertAdjacentHTML('beforeend', html);
+          bootstrap.Modal.getOrCreateInstance(document.getElementById('secretaryClassIntegrityAuditModal')).show();
+          console.info('[AUDIT CLASSES/EFFECTIFS]', { total: students.length, activeYear, activeYearCount, otherYear, noYear, noBranch, noClass, branchScope, branchVisibleCount, enrollmentCount: activeEnrollments, unlinkedEnrollments, duplicateEnrollmentPairs, alerts: rows });
+        } catch (error) {
+          console.error('runSecretaryClassIntegrityAudit', error);
+          showNotification('Échec de l’audit : ' + (error.message || error), 'danger');
+        } finally {
+          if (button) { button.disabled = false; button.innerHTML = originalText || '<i class="bi bi-shield-check me-1"></i> Audit classes/effectifs'; }
+        }
+      }
+
       function loadStudents(currentUID) {
-        database.ref('students').on('value', (snapshot) => {
+        // Remove previous listeners so stale callbacks cannot overwrite another account's state.
+        if (_studentsListenerRef && _studentsValueListener) _studentsListenerRef.off('value', _studentsValueListener);
+        const loadGeneration = ++_studentsLoadGeneration;
+        const studentsRef = database.ref('students');
+        const studentsListener = (snapshot) => {
+          if (loadGeneration !== _studentsLoadGeneration) return;
           studentsData = [];
           console.log('👨‍🎓 Loading students from /students...');
 
@@ -225,37 +795,47 @@
             }
 
             // ═══ NORMALIZE VALUES ═══
-            student.branch = (student.branch || "").toLowerCase().trim();
+            student.branch = secretaryStudentBranch(student);
             
-            // Preserve every class representation found on the student record.
-            // Some older records use a string, an array, or objects containing class IDs/names.
-            const classValues = [];
-            const addClassValue = value => {
-              if (Array.isArray(value)) { value.forEach(addClassValue); return; }
+            // Une seule classe active par fiche. Priorité au champ canonique "class",
+            // puis "classe", "classes", et enfin les alias hérités si les champs principaux sont vides.
+            // Ne jamais fusionner les alias historiques : cela plaçait un élève dans plusieurs classes.
+            const classRecordsForStudents = (Array.isArray(classesData) && classesData.length)
+              ? classesData
+              : (Array.isArray(allClassesData) ? allClassesData : []);
+            const firstClassValue = value => {
+              if (Array.isArray(value)) return value.length ? firstClassValue(value[0]) : '';
               if (value && typeof value === 'object') {
-                addClassValue(value.name || value.className || value.class || value.classe || value.id || '');
-                return;
+                return firstClassValue(value.name || value.className || value.class || value.classe || value.id || value.classId || '');
               }
-              if (value !== undefined && value !== null) {
-                String(value).split(',').map(v => v.trim()).filter(Boolean).forEach(v => {
-                  if (!classValues.some(existing => normalizeKey(existing) === normalizeKey(v))) classValues.push(v);
-                });
-              }
+              return String(value ?? '').split(',').map(v => v.trim()).find(Boolean) || '';
             };
-            addClassValue(student.classes);
-            addClassValue(student.class);
-            addClassValue(student.classe);
-            addClassValue(student.className);
-            addClassValue(student.class_name);
-            [student.classId, student.classeId].forEach(classId => {
-              if (classId === undefined || classId === null || String(classId).trim() === '') return;
-              const classRecord = (Array.isArray(classesData) ? classesData : []).find(record =>
-                normalizeKey(record.id || record.classId || '') === normalizeKey(classId)
+            let canonicalClassValue = [
+              student.class, student.classe, student.classes, student.className, student.class_name,
+              student.classroom, student.assignedClass, student.classAssigned, student.classeAffectee
+            ].map(firstClassValue).find(Boolean) || '';
+            let canonicalClassRecord = classRecordsForStudents.find(record =>
+              [record.id, record.classId].some(value => value && normalizeKey(value) === normalizeKey(canonicalClassValue))
+            );
+            if (!canonicalClassRecord) {
+              canonicalClassRecord = classRecordsForStudents.find(record =>
+                normalizeKey(record.name || record.className || record.class || record.classe || '') === normalizeKey(canonicalClassValue)
               );
-              addClassValue(classRecord?.name || classRecord?.className || classRecord?.class || classRecord?.classe || classId);
-            });
-            student.class = classValues[0] || '';
-            student.classes = classValues;
+            }
+            if (!canonicalClassValue) {
+              const storedClassId = student.classId || student.classID || student.classeId || student.classeID || '';
+              canonicalClassRecord = classRecordsForStudents.find(record =>
+                [record.id, record.classId].some(value => value && normalizeKey(value) === normalizeKey(storedClassId))
+              );
+              canonicalClassValue = canonicalClassRecord
+                ? String(canonicalClassRecord.name || canonicalClassRecord.className || canonicalClassRecord.class || canonicalClassRecord.classe || '')
+                : String(storedClassId || '');
+            } else if (canonicalClassRecord) {
+              canonicalClassValue = String(canonicalClassRecord.name || canonicalClassRecord.className || canonicalClassRecord.class || canonicalClassRecord.classe || canonicalClassValue).trim();
+            }
+            student.class = canonicalClassValue;
+            student.classe = canonicalClassValue;
+            student.classes = canonicalClassValue ? [canonicalClassValue] : [];
 
             // ═══ VALIDATION - Log warnings but still include student ═══
             if (!student.name || !student.name.trim()) {
@@ -278,29 +858,60 @@
             studentsData.push(student);
           });
 
-                    const activeYear = getActiveSecretarySchoolYear();
+          // Conserver toutes les fiches : les filtres ne doivent pas les supprimer de la liste générale.
+          allStudentsData = studentsData.slice();
+          const activeYear = getActiveSecretarySchoolYear();
+          const studentsBeforeYearFilter = studentsData.length;
+          let studentsExcludedOtherYears = 0;
           studentsData = studentsData.filter(student => {
             const studentYear = normalizeSecretarySchoolYear(student.academicYear || student.anneeAcademique || student.schoolYear || student.year || '');
-            // Legacy student records often have no academic-year field. Keep those records
-            // available for class exports instead of silently removing every one of them.
-            // Records explicitly assigned to a different year remain excluded.
-            return !studentYear || studentYear === activeYear;
+            // Les fiches sans année sont conservées pour éviter une disparition silencieuse.
+            // Les fiches explicitement rattachées à une autre année restent exclues.
+            const keep = !studentYear || studentYear === activeYear;
+            if (!keep) studentsExcludedOtherYears++;
+            return keep;
           });
-          console.log('Active academic year:', activeYear, '| Students available (including legacy records without year):', studentsData.length);
+          console.log('[AUDIT EFFECTIFS] /students:', studentsBeforeYearFilter,
+            '| année active:', activeYear, '| exclues année différente:', studentsExcludedOtherYears,
+            '| après filtre année:', studentsData.length);
 
-console.log('📈 Total students loaded:', studentsData.length);
+          // Un compte limité à une branche ne doit voir que cette branche.
+          // Le journal montre exactement combien de fiches sont exclues par cette règle.
+          const accountBranchScope = secretaryNormalizeBranch(accountBranchConfig || '');
+          if (accountBranchScope) {
+            const beforeBranchScope = studentsData.length;
+            let missingBranchCount = 0;
+            studentsData = studentsData.filter(student => {
+              const studentBranch = secretaryStudentBranch(student);
+              if (!studentBranch) {
+                // Les classes peuvent arriver après /students depuis Firebase.
+                // Garder provisoirement ces fiches en mémoire; filterStudents()
+                // les masquera tant que leur branche n'est pas identifiable.
+                missingBranchCount++;
+                return true;
+              }
+              return studentBranch === accountBranchScope;
+            });
+            console.log('[AUDIT EFFECTIFS] branche du compte:', accountBranchScope,
+              '| conservées pour filtrage:', studentsData.length, '/', beforeBranchScope,
+              '| en attente de résolution de branche:', missingBranchCount,
+              '| exclues autre branche:', beforeBranchScope - studentsData.length - missingBranchCount);
+          }
+          console.log('[AUDIT EFFECTIFS] total final pour ce compte:', studentsData.length,
+            '| compte:', currentUser?.email || 'utilisateur non identifié');
 
+          const studentCount = getSecretaryRealEnrolledStudents().length;
           const statsStudentsEl = document.getElementById('statsStudents');
-          if (statsStudentsEl) statsStudentsEl.innerText = studentsData.length;
+          if (statsStudentsEl) statsStudentsEl.innerText = studentCount;
 
           const homeStatsEl = document.getElementById('homeStatsStudents');
-          if (homeStatsEl) homeStatsEl.innerText = studentsData.length;
+          if (homeStatsEl) homeStatsEl.innerText = studentCount;
 
           function finalizeStudentRender(studentsToRender) {
             filteredStudents = studentsToRender;
             renderStudents();
-            populateClassFilter();
             populateBranchFilter();
+            populateClassFilter();
             populateTeacherSelects();
             populateStudentSelects();
             populateEnrolledBranchFilter();
@@ -310,23 +921,70 @@ console.log('📈 Total students loaded:', studentsData.length);
 
           if (currentUID) {
             database.ref('users/' + currentUID).once('value').then(teacherSnap => {
+              if (loadGeneration !== _studentsLoadGeneration) return;
               const teacher = teacherSnap.val();
 
+              if (loadGeneration !== _studentsLoadGeneration) return;
               if (!teacher) {
-                console.warn('⚠️ User data not found for UID', currentUID);
-                // Pas de données utilisateur -> montrer tous les élèves
+                console.warn('User data not found for UID', currentUID, '- refusing to show an unscoped student list');
+                finalizeStudentRender([]);
+                return;
+              }
+
+              const userRole = teacher.role || teacher.userRole || teacher.type || '';
+              if (secretaryRoleCanViewAllStudents(userRole)) {
+                // La direction et l'administration voient les fiches de toutes les branches.
+                accountCanViewAllStudents = true;
+                studentsData = allStudentsData.slice();
+                accountBranchConfig = '';
+                accountSectionConfig = '';
+                selectedBranchConfig = '';
+                try { localStorage.removeItem(branchConfigStorageKey); } catch (_) {}
+                ['searchStudent', 'classFilter', 'branchFilter', 'studentSectionFilter'].forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+                const statsStudentsEl = document.getElementById('statsStudents');
+                if (statsStudentsEl) statsStudentsEl.innerText = studentsData.length;
+                const homeStatsEl = document.getElementById('homeStatsStudents');
+                if (homeStatsEl) homeStatsEl.innerText = studentsData.length;
+                console.log('[VISIBILITÉ ÉLÈVES] Toutes les fiches Firebase affichées :', studentsData.length);
                 finalizeStudentRender(studentsData);
                 return;
               }
 
-              // Si l'utilisateur est secrétaire ou directeur, montrer tous les élèves
-              if (teacher.role === 'secretary' || teacher.role === 'director') {
-                console.log('👨‍💼 User is secretary/director, showing all students');
+              // Un compte secrétariat reste limité à la branche définie dans son profil.
+              if (secretaryRoleIsBranchScoped(userRole)) {
+                accountCanViewAllStudents = false;
+                accountBranchConfig = secretaryNormalizeBranch(
+                  teacher.branchConfig || teacher.branch || teacher.branche || teacher.branchName ||
+                  teacher.schoolBranch || teacher.school_branch || accountBranchConfig
+                );
+                selectedBranchConfig = accountBranchConfig;
+                if (accountBranchConfig) localStorage.setItem(branchConfigStorageKey, accountBranchConfig);
+                else localStorage.removeItem(branchConfigStorageKey);
+
+                const activeYear = normalizeSecretarySchoolYear(getActiveSecretarySchoolYear());
+                studentsData = allStudentsData.filter(student => {
+                  const studentYear = normalizeSecretarySchoolYear(
+                    student.academicYear || student.anneeAcademique || student.schoolYear || student.year || ''
+                  );
+                  if (studentYear && studentYear !== activeYear) return false;
+                  const studentBranch = secretaryStudentBranch(student);
+                  // Ne pas éliminer définitivement les anciennes fiches avant le chargement des classes.
+                  // Le filtre d'affichage, lui, bloque toujours les fiches sans branche identifiable.
+                  return !accountBranchConfig || !studentBranch || studentBranch === accountBranchConfig;
+                });
+                const studentCount = getSecretaryRealEnrolledStudents().length;
+                const statsStudentsEl = document.getElementById('statsStudents');
+                if (statsStudentsEl) statsStudentsEl.innerText = studentCount;
+                const homeStatsEl = document.getElementById('homeStatsStudents');
+                if (homeStatsEl) homeStatsEl.innerText = studentCount;
+                enforceSecretaryBranchLock();
                 finalizeStudentRender(studentsData);
                 return;
+              } else {
+                accountCanViewAllStudents = false;
               }
 
-              const teacherBranch = (teacher.branch || '').toLowerCase().trim();
+              const teacherBranch = secretaryNormalizeBranch(teacher.branch || teacher.branche || teacher.branchName || '');
               const teacherClassesRaw = teacher.classes || '';
               const teacherClasses = Array.isArray(teacherClassesRaw)
                 ? teacherClassesRaw.map(c => c.toString().trim()).filter(Boolean)
@@ -335,25 +993,14 @@ console.log('📈 Total students loaded:', studentsData.length);
               const filtered = studentsData.filter(s => {
                 if (!s) return false;
 
-                const studentBranch = (s.branch || '').toLowerCase().trim();
-                const studentClassRaw = s.classes || '';
-                const studentClasses = Array.isArray(studentClassRaw)
-                  ? studentClassRaw.map(c => c.toString().trim()).filter(Boolean)
-                  : studentClassRaw.toString().split(',').map(c => c.trim()).filter(Boolean);
+                const studentBranch = secretaryStudentBranch(s);
 
                 const studentTeacherId = (s.teacherId || '').trim();
 
                 const matchUID = studentTeacherId === currentUID;
                 const matchBranch = teacherBranch ? studentBranch === teacherBranch : true;
-
-                let matchClass = false;
-                if (!teacherClasses || teacherClasses.length === 0) {
-                  matchClass = true;
-                } else {
-                  matchClass = studentClasses.some(sc =>
-                    teacherClasses.some(tc => tc.toLowerCase().trim() === sc.toLowerCase().trim())
-                  );
-                }
+                const matchClass = !teacherClasses.length ||
+                  teacherClasses.some(className => secretaryStudentMatchesClass(s, className, teacherBranch));
 
                 const match = matchUID && matchBranch && matchClass;
 
@@ -366,8 +1013,9 @@ console.log('📈 Total students loaded:', studentsData.length);
 
               finalizeStudentRender(filtered);
             }).catch(err => {
-              console.error('Erreur lors de la récupération du teacher:', err);
-              finalizeStudentRender(studentsData);
+              if (loadGeneration !== _studentsLoadGeneration) return;
+              console.error('Error reading user profile:', err);
+              finalizeStudentRender([]);
             });
           } else {
             finalizeStudentRender(studentsData);
@@ -375,7 +1023,11 @@ console.log('📈 Total students loaded:', studentsData.length);
 
           // données de bulletins simulées, calculées un peu après le chargement
           setTimeout(initReportsData, 1000);
-        });
+        };
+        _studentsListenerRef = studentsRef;
+        _studentsValueListener = studentsListener;
+        _studentsListenerAttached = true;
+        studentsRef.on('value', studentsListener);
       }
 
       function refreshSecretaryClassViews() {
@@ -392,6 +1044,10 @@ console.log('📈 Total students loaded:', studentsData.length);
         populateClassSelect('audioBookClass');
         populateReportClassesSelect();
         populateImportClassSelect();
+        // Les classes Firebase peuvent arriver après le chargement initial des élèves.
+        // Rafraîchir aussi les filtres de la section Élèves pour afficher les classes réelles.
+        populateBranchFilter();
+        populateClassFilter();
         applyBranchConfig();
         // Recharger le filtre ?l?ves apr?s r?ception des classes r?elles depuis Firebase.
         populateClassFilter();
@@ -456,7 +1112,7 @@ console.log('📈 Total students loaded:', studentsData.length);
             const y = normalizeSecretarySchoolYear(c.academicYear || c.anneeAcademique || c.schoolYear || c.year || '');
             if (y && y !== activeYear) return false;
             const name = normalizeKey(c.name || c.className || c.class || c.classe || c.id || '');
-            const branch = normalizeKey(c.branch || c.branche || c.branchName || c.schoolBranch || '');
+            const branch = secretaryNormalizeBranch(c.branch || c.branche || c.branchName || c.schoolBranch || '');
             const key = [y || activeYear || '', branch, name].join('|');
             if (!name || seenClassKeys.has(key)) return false;
             seenClassKeys.add(key);
@@ -464,10 +1120,10 @@ console.log('📈 Total students loaded:', studentsData.length);
           });
 
           window.getSecretaryClassesForBranch = function(branchValue) {
-            const branch = normalizeKey(branchValue || '');
+            const branch = secretaryNormalizeBranch(branchValue || '');
             if (!branch) return Array.isArray(classesData) ? classesData.slice() : [];
             return (Array.isArray(classesData) ? classesData : []).filter(c => {
-              return normalizeKey(c.branch || c.branche || c.branchName || c.schoolBranch || '') === branch;
+              return secretaryNormalizeBranch(c.branch || c.branche || c.branchName || c.schoolBranch || '') === branch;
             });
           };
 
@@ -475,6 +1131,10 @@ console.log('📈 Total students loaded:', studentsData.length);
 
           console.log('classesData loaded from /classes:', classesData.length, 'active year:', activeYear);
           refreshSecretaryClassViews();
+          if (currentUser?.uid && _studentsReconciledWithClassesUid !== currentUser.uid) {
+            _studentsReconciledWithClassesUid = currentUser.uid;
+            loadStudents(currentUser.uid);
+          }
         };
 
         window.__secretaryClassesListener = listener;
@@ -483,6 +1143,8 @@ console.log('📈 Total students loaded:', studentsData.length);
       }
 
       function loadTeachersFromUsers() {
+        if (!database || _teachersListenerAttached) return;
+        _teachersListenerAttached = true;
         // ═══ FIX TEACHERS DISPLAY (FROM users) ═══
         // Fetch from /users
         // Display ONLY users where: role === "teacher"
@@ -620,6 +1282,8 @@ console.log('📈 Total students loaded:', studentsData.length);
       }
 
       function loadAssignments() {
+        if (!database || _assignmentsListenerAttached) return;
+        _assignmentsListenerAttached = true;
         database.ref('assignments').on('value', (snapshot) => {
           assignmentsData = [];
           snapshot.forEach(child => {
@@ -631,6 +1295,8 @@ console.log('📈 Total students loaded:', studentsData.length);
       }
 
       function loadTests() {
+        if (!database || _testsListenerAttached) return;
+        _testsListenerAttached = true;
         database.ref('tests').on('value', (snapshot) => {
           testsData = [];
           snapshot.forEach(child => {
@@ -641,6 +1307,8 @@ console.log('📈 Total students loaded:', studentsData.length);
       }
 
       function loadExams() {
+        if (!database || _examsListenerAttached) return;
+        _examsListenerAttached = true;
         database.ref('exams').on('value', (snapshot) => {
           examsData = [];
           snapshot.forEach(child => {
@@ -651,6 +1319,8 @@ console.log('📈 Total students loaded:', studentsData.length);
       }
 
       function loadVacationWorks() {
+        if (!database || _vacationWorksListenerAttached) return;
+        _vacationWorksListenerAttached = true;
         database.ref('vacationWorks').on('value', (snapshot) => {
           vacationWorksData = [];
           snapshot.forEach(child => {
@@ -661,6 +1331,8 @@ console.log('📈 Total students loaded:', studentsData.length);
       }
 
       function loadBooks() {
+        if (!database || _booksListenerAttached) return;
+        _booksListenerAttached = true;
         database.ref('books').on('value', (snapshot) => {
           booksData = [];
           snapshot.forEach(child => {
@@ -673,6 +1345,8 @@ console.log('📈 Total students loaded:', studentsData.length);
       }
 
       function loadInscriptions() {
+        if (!database || _inscriptionsListenerAttached) return;
+        _inscriptionsListenerAttached = true;
         database.ref('inscriptions-scolaires').on('value', (snapshot) => {
           inscriptionsData = [];
           snapshot.forEach(child => {
@@ -685,10 +1359,13 @@ console.log('📈 Total students loaded:', studentsData.length);
           
           populateEnrolledBranchFilter();
           renderEnrolledStudents();
+          updateSecretaryRealEnrollmentCount();
         });
       }
 
       function loadMessages() {
+        if (!database || _messagesListenerAttached) return;
+        _messagesListenerAttached = true;
         database.ref('messages').orderByChild('timestamp').on('value', (snapshot) => {
           messagesData = [];
           snapshot.forEach(child => {
@@ -701,6 +1378,8 @@ console.log('📈 Total students loaded:', studentsData.length);
       }
 
       function loadActivities() {
+        if (!database || _activitiesListenerAttached) return;
+        _activitiesListenerAttached = true;
         database.ref('activities').orderByChild('timestamp').limitToLast(50).on('value', (snapshot) => {
           activitiesData = [];
           snapshot.forEach(child => {
@@ -793,9 +1472,21 @@ console.log('📈 Total students loaded:', studentsData.length);
         tbody.innerHTML = html;
       }
 
+      function updateUserBulletinTypeVisibility() {
+        const isTeacher = document.getElementById('userRole').value === 'teacher';
+        document.getElementById('userBulletinTypeWrap').style.display = isTeacher ? 'block' : 'none';
+      }
+
+      document.addEventListener('DOMContentLoaded', () => {
+        const roleSelect = document.getElementById('userRole');
+        if (roleSelect) roleSelect.addEventListener('change', updateUserBulletinTypeVisibility);
+      });
+
       function openAddUserModal() {
         currentUserId = null;
         document.getElementById('userForm').reset();
+        document.getElementById('userBulletinType').value = 'lower';
+        updateUserBulletinTypeVisibility();
         document.getElementById('userModalTitle').textContent = 'Nouvel Utilisateur';
         document.getElementById('userPassword').style.display = 'block';
         document.getElementById('userPasswordLabel').textContent = 'Mot de passe *';
@@ -813,6 +1504,9 @@ console.log('📈 Total students loaded:', studentsData.length);
         document.getElementById('userName').value = user.name || '';
         document.getElementById('userEmail').value = user.email || '';
         document.getElementById('userRole').value = user.role || '';
+        const savedBulletinType = String(user.bulletinType || user.reportCardType || '').toLowerCase();
+        document.getElementById('userBulletinType').value = savedBulletinType === 'upper' || savedBulletinType === 'upper_level' ? 'upper' : 'lower';
+        updateUserBulletinTypeVisibility();
         document.getElementById('userStatus').value = user.status || 'active';
         document.getElementById('userPassword').value = '';
         document.getElementById('userPassword').style.display = 'none';
@@ -835,6 +1529,7 @@ console.log('📈 Total students loaded:', studentsData.length);
           email: document.getElementById('userEmail').value,
           role: document.getElementById('userRole').value,
           status: document.getElementById('userStatus').value,
+          ...(document.getElementById('userRole').value === 'teacher' ? { bulletinType: document.getElementById('userBulletinType').value, reportCardType: document.getElementById('userBulletinType').value } : {}),
           updatedAt: new Date().toISOString()
         };
 
@@ -913,7 +1608,7 @@ console.log('📈 Total students loaded:', studentsData.length);
       }
       async function loadSecretaryTrash(){
         const body=document.getElementById('secretaryTrashTableBody');if(!body)return;
-        body.innerHTML='<tr><td colspan="5" class="text-center py-4"><i class="bi bi-arrow-repeat spin me-2"></i>Chargement...</td></tr>';
+        body.innerHTML='<tr><td colspan="6" class="text-center py-4"><i class="bi bi-arrow-repeat spin me-2"></i>Chargement...</td></tr>';
         try{
           const snap=await secretaryTrashRef.once('value'),rows=[];
           snap.forEach(ch=>{const x=ch.val()||{};rows.push({id:ch.key,...x});});
@@ -951,6 +1646,25 @@ console.log('📈 Total students loaded:', studentsData.length);
       function renderStudents() {
         const tbody = document.getElementById('studentsTable');
         if (!tbody) return;
+        // Cellule locale à renderStudents : évite le ReferenceError "cell is not defined".
+        const cell = (value, allowHtml = false) => {
+          const content = value == null ? '' : String(value);
+          const safeContent = allowHtml ? content : content.replace(/[&<>"']/g, ch => ({
+            '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
+          })[ch]);
+          return '<td>' + safeContent + '</td>';
+        };
+        const table = tbody.closest('table');
+        if (table) {
+          table.style.borderCollapse = 'collapse';
+          table.querySelectorAll('thead th').forEach(th => {
+            th.style.backgroundColor = '#D9EAF7';
+            th.style.color = '#17365D';
+            th.style.fontWeight = '700';
+            th.style.border = '1px solid #7EA6C9';
+            th.style.verticalAlign = 'middle';
+          });
+        }
         
         console.log('🎨 renderStudents() called');
         console.log('   studentsData total:', studentsData.length);
@@ -958,46 +1672,88 @@ console.log('📈 Total students loaded:', studentsData.length);
         
         if (filteredStudents.length === 0) {
           if (studentsData.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="8" class="text-center text-danger"><strong>❌ AUCUN ÉLÈVE CHARGÉ</strong><br><small>Vérifiez Firebase /students ou la console pour les erreurs</small></td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="10" class="text-center text-danger"><strong>❌ AUCUN ÉLÈVE CHARGÉ</strong><br><small>Vérifiez Firebase /students ou la console pour les erreurs</small></td></tr>`;
           } else {
-            tbody.innerHTML = `<tr><td colspan="8" class="text-center">Aucun élève ne correspond aux filtres (${studentsData.length} élè ve(s) au total)</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="10" class="text-center">Aucun élève ne correspond aux filtres (${studentsData.length} élè ve(s) au total)</td></tr>`;
           }
+          updateSecretaryStudentSelectionUI();
           return;
         }
         let html = '';
-        filteredStudents.forEach(s => {
+        filteredStudents.forEach((s, index) => {
+          // Firebase push IDs are used in action buttons; encode them before embedding in HTML.
+          const safeId = encodeURIComponent(String(s.id || s.uid || s.studentId || ''));
+          const selectable = !!s.id && !s._registrationOnly;
+          const checked = selectable && secretaryStudentSelection.has(String(s.id));
           const teacher = teachersData.find(t => t.uid === s.teacherId || t.id === s.teacherId);
           const teacherName = teacher ? teacher.name : 'Non assigné';
           const teacherBadge = teacher ? `<span class="badge bg-success">${teacherName}</span>` : `<span class="badge bg-secondary">Non assigné</span>`;
           
           // Display branch and class with warning if missing
-          const rawStudentClasses = Array.isArray(s.classes)
-            ? s.classes.map(cls => cls?.toString().trim()).filter(Boolean)
-            : (s.classes || s.class || s.classe || '').toString().split(',').map(cls => cls.trim()).filter(Boolean);
-          const studentClasses = [...new Set(rawStudentClasses.map(className => {
-            const classRecord = (Array.isArray(classesData) ? classesData : []).find(record =>
-              normalizeKey(record.id || record.classId || '') === normalizeKey(className)
-            );
-            return String(classRecord?.name || classRecord?.className || classRecord?.class || classRecord?.classe || className).trim();
-          }))];
+          const studentClasses = secretaryStudentClassNames(s);
           const classDisplay = studentClasses.length > 0 ? studentClasses.join(', ') : '<span class="badge bg-danger">SANS CLASSE</span>';
           
           html += `<tr>
-            <td>${s.name || ''}</td>
-            <td>${classDisplay}</td>
-            <td>${s.gender || ''}</td>
-            <td>${s.parent || ''}</td>
-            <td>${s.phone || ''}</td>
-            <td>${teacherBadge}</td>
-            <td>${s.dateAdded ? new Date(s.dateAdded).toLocaleDateString() : ''}</td>
+            <td class="text-center"><input type="checkbox" class="form-check-input secretary-student-select" data-student-id="${safeId}" ${checked ? 'checked' : ''} ${selectable ? 'onchange="toggleSecretaryStudentSelection(this.dataset.studentId, this.checked)"' : 'disabled aria-label="Inscription sans fiche élève modifiable"'}></td>
+            <td style="background:#D9EAF7;color:#17365D;font-weight:700;text-align:center">${index + 1}</td>
+            ${cell(s.name || s.fullName || s.nomPrenom || s.nomComplet)}
+            ${cell(classDisplay, true)}
+            ${cell(s.gender || s.sexe || s.sex)}
+            ${cell(s.parent || s.parentName || s.chefNomPrenom)}
+            ${cell(s.phone || s.parentPhone || s.chefTelephone)}
+            <td style="background:${teacherName !== 'Non assigné' ? (index % 2 ? '#F5F9FC' : '#FFFFFF') : '#FFF2CC'}">${teacherBadge}</td>
+            ${cell(s.dateAdded ? new Date(s.dateAdded).toLocaleDateString('fr-FR') : '')}
             <td>
-              <button class="btn btn-sm btn-outline-info" onclick="viewStudentProfile('${s.id}')"><i class="bi bi-eye"></i></button>
-              <button class="btn btn-sm btn-outline-primary" onclick="editStudent('${s.id}')"><i class="bi bi-pencil"></i></button>
-              <button class="btn btn-sm btn-outline-danger" onclick="deleteStudent('${s.id}')"><i class="bi bi-trash"></i></button>
+              ${s.id ? `<button class="btn btn-sm btn-outline-info" onclick="viewStudentProfile('${safeId}')"><i class="bi bi-eye"></i></button>
+              <button class="btn btn-sm btn-outline-primary" onclick="editStudent('${safeId}')"><i class="bi bi-pencil"></i></button>
+              <button class="btn btn-sm btn-outline-danger" onclick="deleteStudent('${safeId}')"><i class="bi bi-trash"></i></button>` : '<span class="text-muted">Inscription</span>'}
             </td>
           </tr>`;
         });
         tbody.innerHTML = html;
+        updateSecretaryStudentSelectionUI();
+      }
+
+      function updateSecretaryStudentSelectionUI() {
+        const existingIds = new Set(studentsData.filter(student => student.id && !student._registrationOnly).map(student => String(student.id)));
+        secretaryStudentSelection.forEach(id => {
+          if (!existingIds.has(id)) secretaryStudentSelection.delete(id);
+        });
+        const toolbar = document.getElementById('secretaryStudentBulkToolbar');
+        const count = document.getElementById('secretaryStudentBulkCount');
+        const master = document.getElementById('secretaryStudentSelectVisible');
+        const visible = Array.from(document.querySelectorAll('#studentsTable .secretary-student-select:not(:disabled)'));
+        const selectedVisible = visible.filter(checkbox => checkbox.checked).length;
+        if (toolbar) toolbar.classList.toggle('d-none', secretaryStudentSelection.size === 0);
+        if (count) count.textContent = secretaryStudentSelection.size + ' élève' + (secretaryStudentSelection.size === 1 ? '' : 's') + ' sélectionné' + (secretaryStudentSelection.size === 1 ? '' : 's');
+        if (master) {
+          master.checked = visible.length > 0 && selectedVisible === visible.length;
+          master.indeterminate = selectedVisible > 0 && selectedVisible < visible.length;
+          master.disabled = visible.length === 0;
+        }
+      }
+
+      function toggleSecretaryStudentSelection(encodedId, checked) {
+        const id = decodeURIComponent(String(encodedId || ''));
+        if (!studentsData.some(student => String(student.id) === id && !student._registrationOnly)) return;
+        if (checked) secretaryStudentSelection.add(id);
+        else secretaryStudentSelection.delete(id);
+        renderStudents();
+      }
+
+      function toggleVisibleSecretaryStudentSelection(checked) {
+        filteredStudents.forEach(student => {
+          if (!student.id || student._registrationOnly) return;
+          const id = String(student.id);
+          if (checked) secretaryStudentSelection.add(id);
+          else secretaryStudentSelection.delete(id);
+        });
+        renderStudents();
+      }
+
+      function clearSecretaryStudentSelection() {
+        secretaryStudentSelection.clear();
+        renderStudents();
       }
 
       // ══════════════════════════════════════════════════════════════════════════════
@@ -1132,6 +1888,15 @@ console.log('📈 Total students loaded:', studentsData.length);
           window.teacherAttendanceState = { initialized: false, academicYear: '', trimester: '', startDate: '2026-09-07', endDate: '', weeks: [] };
         }
         const state = window.teacherAttendanceState;
+        if (!window.teacherAttendanceFirebaseListenerAttached && typeof database !== 'undefined' && database) {
+          window.teacherAttendanceFirebaseListenerAttached = true;
+          database.ref('teacher_attendance').on('value', function(snapshot) {
+            window.teacherAttendanceFirebaseRecords = snapshot.val() || {};
+            if (window.teacherAttendanceState && window.teacherAttendanceState.initialized) renderTeacherAttendanceSheet();
+          }, function(error) {
+            console.warn('Could not load mobile teacher attendance:', error);
+          });
+        }
         try {
           if (forceReload || !state.initialized) {
             let config = {};
@@ -1223,10 +1988,49 @@ console.log('📈 Total students loaded:', studentsData.length);
         if (!times[rowKey]) times[rowKey] = {};
         times[rowKey][input.classList.contains('attendance-exit-time') ? 'exit' : 'entry'] = String(input.value || '').trim();
         localStorage.setItem(teacherAttendanceTimesStorageKey(weekId), JSON.stringify(times));
+        // Sync manual secretary edits with the mobile attendance app through Firebase.
+        try {
+          const decoded = decodeURIComponent(rowKey);
+          const separator = decoded.indexOf('|');
+          if (separator > 0 && typeof database !== 'undefined' && database) {
+            const date = decoded.slice(0, separator);
+            const teacherId = decoded.slice(separator + 1);
+            const field = input.classList.contains('attendance-exit-time') ? 'departure' : 'arrival';
+            const ref = database.ref('teacher_attendance/' + teacherId + '/' + date + '/' + field);
+            const entered = String(input.value || '').trim();
+            if (!entered) {
+              ref.remove();
+            } else {
+              const teacher = (teachersData || []).find(function(t) { return String(t.uid || t.id || '') === teacherId; });
+              ref.update({
+                time: entered,
+                timestamp: Date.now(),
+                teacherName: teacherAttendanceTeacherName(teacher || {}),
+                source: 'secretary_web'
+              }).catch(function(error) { console.warn('Teacher attendance sync failed:', error); });
+            }
+          }
+        } catch (syncError) {
+          console.warn('Could not sync secretary attendance edit to Firebase:', syncError);
+        }
       }
 
       function teacherAttendanceGetTimeValue(weekId, rowKey, type) {
         const times = teacherAttendanceReadTimes(weekId);
+        // Prefer Firebase values so records made by the Android app appear in the secretary sheet.
+        try {
+          const decoded = decodeURIComponent(rowKey);
+          const separator = decoded.indexOf('|');
+          if (separator > 0) {
+            const date = decoded.slice(0, separator);
+            const teacherId = decoded.slice(separator + 1);
+            const record = window.teacherAttendanceFirebaseRecords &&
+              window.teacherAttendanceFirebaseRecords[teacherId] &&
+              window.teacherAttendanceFirebaseRecords[teacherId][date];
+            const event = record && record[type === 'exit' ? 'departure' : 'arrival'];
+            if (event && event.time) return String(event.time).slice(0, 5);
+          }
+        } catch (_) {}
         if (times[rowKey] && times[rowKey][type]) return String(times[rowKey][type]);
         const className = type === 'exit' ? 'attendance-exit-time' : 'attendance-entry-time';
         const nodes = document.querySelectorAll('.' + className + '[data-attendance-key]');
@@ -1254,6 +2058,10 @@ console.log('📈 Total students loaded:', studentsData.length);
               const branch = teacherAttendanceEscapeHtml(teacherAttendanceBranchLabel(teacher.branch || teacher.branche || teacher.branchName || teacher.schoolBranch || ''));
               const entryValue = teacherAttendanceGetTimeValue(week.id, rowKey, 'entry');
               const exitValue = teacherAttendanceGetTimeValue(week.id, rowKey, 'exit');
+              const firebaseDay = window.teacherAttendanceFirebaseRecords && window.teacherAttendanceFirebaseRecords[teacherId] && window.teacherAttendanceFirebaseRecords[teacherId][date] || {};
+              const observationText = teacherAttendanceEscapeHtml(firebaseDay.observation || '');
+              const arrivalSignature = firebaseDay.arrival && firebaseDay.arrival.signatureText ? firebaseDay.arrival.signatureText : (firebaseDay.arrival && firebaseDay.arrival.source === 'efs_app' ? 'Scann\u00e9 par EFS APP' : 'Signature');
+              const departureSignature = firebaseDay.departure && firebaseDay.departure.signatureText ? firebaseDay.departure.signatureText : (firebaseDay.departure && firebaseDay.departure.source === 'efs_app' ? 'Scann\u00e9 par EFS APP' : 'Signature');
               const entryField = '<input type="time" class="attendance-time-input attendance-entry-time" data-attendance-key="' + rowKey + '" value="' + teacherAttendanceEscapeHtml(entryValue) + '" aria-label="Heure d\'entrée" onchange="teacherAttendanceSaveTime(this)">';
               const exitField = '<input type="time" class="attendance-time-input attendance-exit-time" data-attendance-key="' + rowKey + '" value="' + teacherAttendanceEscapeHtml(exitValue) + '" aria-label="Heure de sortie" onchange="teacherAttendanceSaveTime(this)">';
               rows.push(
@@ -1264,10 +2072,10 @@ console.log('📈 Total students loaded:', studentsData.length);
                   '<td class="fw-semibold">' + name + '</td>' +
                   '<td>' + branch + '</td>' +
                   '<td class="text-center"><div class="attendance-time-only">' + entryField + '</div></td>' +
-                  '<td class="text-center"><div class="attendance-signature"><span class="attendance-signature-line"></span><span class="attendance-signature-label">Signature</span></div></td>' +
+                  '<td class="text-center"><div class="attendance-signature"><span class="attendance-signature-line"></span><span class="attendance-signature-label">' + teacherAttendanceEscapeHtml(arrivalSignature) + '</span></div></td>' +
                   '<td class="text-center"><div class="attendance-time-only">' + exitField + '</div></td>' +
-                  '<td class="text-center"><div class="attendance-signature"><span class="attendance-signature-line"></span><span class="attendance-signature-label">Signature</span></div></td>' +
-                  '<td class="text-center"><span class="observation-line"></span></td>' +
+                  '<td class="text-center"><div class="attendance-signature"><span class="attendance-signature-line"></span><span class="attendance-signature-label">' + teacherAttendanceEscapeHtml(departureSignature) + '</span></div></td>' +
+                  '<td class="text-center"><span class="observation-line">' + observationText + '</span></td>' +
                 '</tr>'
               );
             });
@@ -1376,7 +2184,7 @@ console.log('📈 Total students loaded:', studentsData.length);
           .replace(/<div class="attendance-signature">/g, '<div style="margin-top:4px;text-align:center;">')
           .replace(/<span class="attendance-signature-line"><\/span>/g, '<span style="display:inline-block;width:62px;height:14px;border-bottom:1px solid #64748b;"></span>')
           .replace(/<span class="attendance-signature-label">Signature<\/span>/g, '<span style="display:block;font-size:7px;color:#64748b;font-weight:600;margin-top:2px;">Signature</span>')
-          .replace(/<span class="observation-line"><\/span>/g, '<span style="display:block;width:100%;height:16px;border-bottom:1px solid #64748b;"></span>');
+          .replace(/<span class="observation-line">([\s\S]*?)<\/span>/g, function(_, value) { return '<span style="display:block;width:100%;min-height:16px;border-bottom:1px solid #64748b;">' + (value || '') + '</span>'; });
         const printContainer = document.createElement('div');
         printContainer.style.width = '100%';
         printContainer.style.background = '#fff';
@@ -1444,6 +2252,53 @@ console.log('📈 Total students loaded:', studentsData.length);
           showNotification('Erreur export PDF : ' + (error.message || error), 'danger');
         } finally {
           printContainer.remove();
+        }
+      }
+
+
+      function exportTeacherAttendanceXLSX() {
+        const state = window.teacherAttendanceState || {};
+        const weekId = document.getElementById('teacherAttendanceWeek')?.value || '';
+        const week = (state.weeks || []).find(function(w) { return w.id === weekId; });
+        if (!week) { showNotification('Sélectionnez une semaine avant l’export Excel.', 'warning'); return; }
+        if (typeof XLSX === 'undefined') { showNotification('La bibliothèque Excel n’est pas disponible.', 'danger'); return; }
+        const teachers = teacherAttendanceVisibleTeachers();
+        if (!teachers.length) { showNotification('Aucun enseignant à exporter.', 'warning'); return; }
+        const branch = teacherAttendanceNormalizeBranch(document.getElementById('teacherAttendanceBranch')?.value || '');
+        const rows = [['N°','Date','Jour','Enseignant','Branche','Heure d’entrée','Heure de sortie','Observation de la Direction','Statut']];
+        const start = teacherAttendanceParseDate(week.start);
+        const end = teacherAttendanceParseDate(week.end);
+        let n = 1;
+        const cursor = new Date(start);
+        while (cursor <= end) {
+          const day = cursor.getDay();
+          if (day >= 1 && day <= 5) {
+            const date = teacherAttendanceIsoDate(cursor);
+            teachers.forEach(function(teacher) {
+              const teacherId = String(teacher.uid || teacher.id || teacher.email || teacher.name || '').trim();
+              const rowKey = encodeURIComponent(date + '|' + teacherId);
+              const firebaseDay = window.teacherAttendanceFirebaseRecords && window.teacherAttendanceFirebaseRecords[teacherId] && window.teacherAttendanceFirebaseRecords[teacherId][date] || {};
+              const arrival = teacherAttendanceGetTimeValue(week.id, rowKey, 'entry');
+              const departure = teacherAttendanceGetTimeValue(week.id, rowKey, 'exit');
+              const status = !arrival ? 'Non pointé' : arrival >= '07:50' ? 'En retard' : 'À l’heure';
+              rows.push([n++, date, teacherAttendanceDayName(date), teacherAttendanceTeacherName(teacher),
+                teacherAttendanceBranchLabel(teacher.branch || teacher.branche || teacher.branchName || teacher.schoolBranch || ''),
+                arrival, departure, String(firebaseDay.observation || ''), status]);
+            });
+          }
+          cursor.setDate(cursor.getDate() + 1);
+        }
+        try {
+          const sheet = XLSX.utils.aoa_to_sheet(rows);
+          sheet['!cols'] = [{wch:6},{wch:13},{wch:15},{wch:28},{wch:18},{wch:15},{wch:15},{wch:48},{wch:15}];
+          const workbook = XLSX.utils.book_new();
+          XLSX.utils.book_append_sheet(workbook, sheet, 'Attendance');
+          const branchPart = branch || 'toutes-branches';
+          XLSX.writeFile(workbook, 'Attendance_' + branchPart + '_' + week.start + '.xlsx');
+          showNotification('Fichier Excel téléchargé : ' + week.label, 'success');
+        } catch (error) {
+          console.error('Teacher Attendance XLSX error:', error);
+          showNotification('Erreur export Excel : ' + (error.message || error), 'danger');
         }
       }
 
@@ -2021,28 +2876,14 @@ console.log('📈 Total students loaded:', studentsData.length);
           return;
         }
 
-        const normalize = value => typeof normalizeKey === 'function' ? normalizeKey(value || '') : String(value || '').normalize('NFKC').trim().toLowerCase();
-        const targetClass = normalize(className);
-        const teacherBranch = normalize(teacher.branch || teacher.branche || teacher.branchName || teacher.schoolBranch);
-        const classRecords = Array.isArray(classesData) ? classesData : [];
-        const targetClassRecord = classRecords.find(c => normalize(c.name || c.className || c.class || c.classe || c.id) === targetClass);
+        const teacherBranch = secretaryNormalizeBranch(teacher.branch || teacher.branche || teacher.branchName || teacher.schoolBranch || '');
+        // Utiliser le même filtre strict que la liste officielle de la classe :
+        // classe + branche doivent correspondre ensemble. Ne pas fusionner les alias historiques.
         const classStudents = studentsData.filter(s => {
-          const values = [];
-          const add = value => {
-            if (Array.isArray(value)) value.forEach(add);
-            else if (value && typeof value === 'object') ['name','className','class','classe','id'].forEach(k => add(value[k]));
-            else if (value != null && String(value).trim()) values.push(String(value).trim());
-          };
-          ['class','classe','className','class_name','classroom','classId','classID','classeId','classeID','classes','assignedClass','assignedClasses'].forEach(k => add(s[k]));
-          const keys = new Set(values.map(normalize));
-          values.forEach(value => {
-            const match = classRecords.find(c => normalize(c.id || '') === normalize(value));
-            if (match) keys.add(normalize(match.name || match.className || match.class || match.classe || ''));
-          });
-          if (!keys.has(targetClass)) return false;
-          let branch = normalize(s.branch || s.branche || s.branchName || s.schoolBranch || '');
-          if (!branch) branch = normalize(targetClassRecord?.branch || targetClassRecord?.branche || targetClassRecord?.branchName || targetClassRecord?.schoolBranch || '');
-          return !teacherBranch || branch === teacherBranch;
+          if (isStudentPendingDeliberationAssignment(s)) return false;
+          if (!secretaryStudentMatchesClass(s, className, teacherBranch)) return false;
+          const studentBranch = secretaryStudentBranch(s);
+          return !teacherBranch || studentBranch === teacherBranch;
         });
         const assignedToThisTeacher = classStudents.filter(s => s.teacherId === currentDetailTeacherId).length;
         const totalStudents = classStudents.length;
@@ -3000,20 +3841,17 @@ console.log('📈 Total students loaded:', studentsData.length);
           .toLowerCase().trim();
       }
 
-      function secretaryValueIsKacyiru(value) {
-        return secretaryNormalizeText(value).includes('kacyiru');
-      }
-
-      function secretaryExportIsKacyiru(data) {
+      function secretaryExportIsBranch(data, branchName) {
+        const isBranch = value => secretaryNormalizeText(value).includes(branchName);
         try {
           const lockedBranch = typeof getSecretaryLockedBranch === 'function'
             ? getSecretaryLockedBranch()
             : '';
-          if (secretaryValueIsKacyiru(lockedBranch)) return true;
+          if (isBranch(lockedBranch)) return true;
 
           const filterName = secretaryNormalizeText(data?.branchName);
           if (filterName && filterName !== 'toutes les branches') {
-            return secretaryValueIsKacyiru(filterName);
+            return isBranch(filterName);
           }
 
           const rows = data?.rows || [];
@@ -3027,7 +3865,7 @@ console.log('📈 Total students loaded:', studentsData.length);
               student.branchId, student.section, inscription.branche, inscription.branch,
               inscription.branchName
             ].filter(value => String(value ?? '').trim());
-            if (branchValues.some(secretaryValueIsKacyiru)) return true;
+            if (branchValues.some(isBranch)) return true;
 
             const studentClass = secretaryNormalizeText(getSecretaryStudentExportClassName(item));
             const classRecord = studentClass ? classRecords.find(record => [
@@ -3040,12 +3878,20 @@ console.log('📈 Total students loaded:', studentsData.length);
             const records = [classRecord, matchingBranchRecord].filter(Boolean);
             return records.some(record => [
               record.branch, record.branche, record.branchName, record.schoolBranch
-            ].some(secretaryValueIsKacyiru));
+            ].some(isBranch));
           });
         } catch (error) {
-          console.warn('Détection Kacyiru impossible :', error);
+          console.warn('Détection de la branche '+branchName+' impossible :', error);
           return false;
         }
+      }
+
+      function secretaryExportIsKacyiru(data) {
+        return secretaryExportIsBranch(data, 'kacyiru');
+      }
+
+      function secretaryExportIsKimisagara(data) {
+        return secretaryExportIsBranch(data, 'kimisagara');
       }
 
       function secretaryStudentExportImageLoads(url) {
@@ -3058,6 +3904,59 @@ console.log('📈 Total students loaded:', studentsData.length);
           };
           image.crossOrigin = 'anonymous';
           image.src = url;
+        });
+      }
+
+      function secretaryCropImageWhitespace(dataUrl) {
+        return new Promise((resolve, reject) => {
+          const image = new Image();
+          image.onload = () => {
+            const sourceCanvas = document.createElement('canvas');
+            sourceCanvas.width = image.naturalWidth;
+            sourceCanvas.height = image.naturalHeight;
+            const sourceContext = sourceCanvas.getContext('2d', { willReadFrequently: true });
+            if (!sourceContext) {
+              reject(new Error('Impossible de préparer l’image de signature.'));
+              return;
+            }
+            sourceContext.drawImage(image, 0, 0);
+            const pixels = sourceContext.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height).data;
+            let left = sourceCanvas.width, top = sourceCanvas.height, right = -1, bottom = -1;
+            for (let y = 0; y < sourceCanvas.height; y++) {
+              for (let x = 0; x < sourceCanvas.width; x++) {
+                const pixel = (y * sourceCanvas.width + x) * 4;
+                if (pixels[pixel + 3] > 16 && Math.min(pixels[pixel], pixels[pixel + 1], pixels[pixel + 2]) < 245) {
+                  left = Math.min(left, x);
+                  top = Math.min(top, y);
+                  right = Math.max(right, x);
+                  bottom = Math.max(bottom, y);
+                }
+              }
+            }
+            if (right < left || bottom < top) {
+              resolve(dataUrl);
+              return;
+            }
+            const padding = Math.ceil(Math.max(right - left + 1, bottom - top + 1) * 0.025);
+            left = Math.max(0, left - padding);
+            top = Math.max(0, top - padding);
+            right = Math.min(sourceCanvas.width - 1, right + padding);
+            bottom = Math.min(sourceCanvas.height - 1, bottom + padding);
+            const width = right - left + 1;
+            const height = bottom - top + 1;
+            const croppedCanvas = document.createElement('canvas');
+            croppedCanvas.width = width;
+            croppedCanvas.height = height;
+            const croppedContext = croppedCanvas.getContext('2d');
+            if (!croppedContext) {
+              reject(new Error('Impossible de recadrer l’image de signature.'));
+              return;
+            }
+            croppedContext.drawImage(image, left, top, width, height, 0, 0, width, height);
+            resolve(croppedCanvas.toDataURL('image/png'));
+          };
+          image.onerror = () => reject(new Error('Impossible de charger l’image de signature de Kimisagara.'));
+          image.src = dataUrl;
         });
       }
 
@@ -3097,8 +3996,40 @@ console.log('📈 Total students loaded:', studentsData.length);
         };
         const logoEden = await loadImageData(new URL('asset/img/logo_eden.png', window.location.href).href);
         const logoRwanda = await loadImageData(new URL('asset/img/logo_rwanda.png', window.location.href).href);
-        const showSignature = secretaryExportIsKacyiru(data);
-        const signature = showSignature ? await loadImageData(new URL('asset/img/SIGNATURE_Serge_transparent.png', window.location.href).href) : null;
+        const signatureBranch = secretaryExportIsKacyiru(data)
+          ? { image: 'asset/img/SIGNATURE_Serge_transparent.png', school: 'Direction de Eden Family School Kacyiru', label: 'Signature Serge' }
+          : secretaryExportIsKimisagara(data)
+            ? { image: 'asset/img/SIGNATURE_MASUDI.png', school: 'Direction de Eden Family School Kimisagara', label: 'Signature Masudi' }
+            : null;
+        const showSignature = !!signatureBranch;
+        let signature = signatureBranch ? await loadImageData(new URL(signatureBranch.image, window.location.href).href) : null;
+        if (signature && signatureBranch.label === 'Signature Masudi') {
+          signature = await secretaryCropImageWhitespace(signature);
+        }
+        const drawSignature = () => {
+          const pageHeight = doc.internal.pageSize.getHeight();
+          const isKimisagaraSignature = signatureBranch.label === 'Signature Masudi';
+          const signatureTop = isKimisagaraSignature ? pageHeight - 45 : pageHeight - 32;
+          doc.setDrawColor(203, 213, 225);
+          doc.line(margin, isKimisagaraSignature ? pageHeight - 49 : pageHeight - 37, pageWidth - margin, isKimisagaraSignature ? pageHeight - 49 : pageHeight - 37);
+          doc.setFont('helvetica', 'bold'); doc.setFontSize(9); doc.setTextColor(30, 58, 95);
+          doc.text(signatureBranch.school, pageWidth / 2, isKimisagaraSignature ? pageHeight - 47 : pageHeight - 35, { align: 'center' });
+          if (signature) {
+            try {
+              if (isKimisagaraSignature) {
+                const imageSize = doc.getImageProperties(signature);
+                const scale = Math.min(52 / imageSize.width, 28 / imageSize.height);
+                const imageWidth = imageSize.width * scale;
+                const imageHeight = imageSize.height * scale;
+                doc.addImage(signature, 'PNG', pageWidth / 2 - imageWidth / 2, signatureTop + (28 - imageHeight) / 2, imageWidth, imageHeight, undefined, 'FAST');
+              } else {
+                doc.addImage(signature, 'PNG', pageWidth / 2 - 23, pageHeight - 32, 46, 15, undefined, 'FAST');
+              }
+            } catch (_) {}
+          }
+          doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(70, 80, 95);
+          doc.text(signatureBranch.label, pageWidth / 2, pageHeight - 14, { align: 'center' });
+        };
         const drawHeader = () => {
           const top = 7;
           if (logoEden) { try { doc.addImage(logoEden, 'PNG', margin, top, 17, 17, undefined, 'FAST'); } catch (_) {} }
@@ -3137,7 +4068,7 @@ console.log('📈 Total students loaded:', studentsData.length);
           doc.autoTable({
             head, body,
             startY: startY + 3,
-            margin: { left: margin, right: margin, top: 12, bottom: showSignature ? 27 : 13 },
+            margin: { left: margin, right: margin, top: 12, bottom: signatureBranch?.label === 'Signature Masudi' ? 55 : (showSignature ? 38 : 13) },
             tableWidth: 'auto',
             theme: 'grid',
             styles: { font: 'helvetica', fontSize: mode === 'short' ? 8 : (columnCount > 7 ? 5.8 : 7), cellPadding: 1.8, overflow: 'linebreak', valign: 'top', lineColor: [190, 198, 207], lineWidth: 0.15, minCellHeight: 6 },
@@ -3155,6 +4086,7 @@ console.log('📈 Total students loaded:', studentsData.length);
               doc.setFont('helvetica', 'normal'); doc.setFontSize(7); doc.setTextColor(90, 100, 110);
               doc.text(`Liste des élèves | ${branchName} | ${academicYear}`, margin, pageHeight - 5);
               doc.text(`Page ${page}`, pageWidth - margin, pageHeight - 5, { align: 'right' });
+              if (showSignature) drawSignature();
             }
           });
           firstTable = false;
@@ -3163,17 +4095,7 @@ console.log('📈 Total students loaded:', studentsData.length);
           doc.setFont('helvetica', 'normal'); doc.setFontSize(10);
           doc.text('Aucun élève trouvé pour cette sélection.', margin, 40);
         }
-        const finalPageHeight = doc.internal.pageSize.getHeight();
-        if (showSignature) {
-          let y = (doc.lastAutoTable?.finalY || 35) + 8;
-          if (y > finalPageHeight - 28) { doc.addPage(); y = 18; }
-          doc.setDrawColor(203, 213, 225); doc.line(margin, y, pageWidth - margin, y);
-          doc.setFont('helvetica', 'bold'); doc.setFontSize(9); doc.setTextColor(30, 58, 95);
-          doc.text('Direction de Eden Family School Kacyiru', pageWidth / 2, y + 6, { align: 'center' });
-          if (signature) { try { doc.addImage(signature, 'PNG', pageWidth / 2 - 23, y + 7, 46, 15, undefined, 'FAST'); } catch (_) {} }
-          doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(70, 80, 95);
-          doc.text('Signature Serge', pageWidth / 2, y + 24, { align: 'center' });
-        }
+        if (firstTable && showSignature) drawSignature();
         const filenameBase = safeText(data.className || branchName || 'Toutes_les_branches').replace(/[^a-z0-9_-]+/gi, '_');
         doc.save((groupByClass ? 'Eleves_par_classe_' : 'Eleves_') + filenameBase + '.pdf');
         showNotification('PDF généré avec un tableau adapté à la page, sans débordement horizontal.', 'success');
@@ -3305,13 +4227,13 @@ console.log('📈 Total students loaded:', studentsData.length);
         select.innerHTML = options;
       }
 
-      function loadTeachersForClass() {
+      function loadReportTeachersForClass() {
         const classSelect = document.getElementById('reportClassesSelect');
         const teacherSelect = document.getElementById('reportTeacherSelect');
 
         // Check if elements exist
         if (!classSelect || !teacherSelect) {
-          console.warn('⚠️ Report class/teacher selects not found, skipping loadTeachersForClass');
+          console.warn('⚠️ Report class/teacher selects not found, skipping loadReportTeachersForClass');
           return;
         }
 
@@ -3393,6 +4315,7 @@ console.log('📈 Total students loaded:', studentsData.length);
         }
 
         select.innerHTML = options;
+        teacherSelect.onchange = loadStudentsForTeacher;
         console.log('✅ Teachers loaded for class selection');
       }
 
@@ -3400,16 +4323,26 @@ console.log('📈 Total students loaded:', studentsData.length);
       function populateStudentClassesSelect() {
         const select = document.getElementById('studentClasses');
         if (!select) return;
-        if (!classesData || classesData.length === 0) {
-          select.innerHTML = '<option value="">Please create classes first in Academic Management</option>';
+        const all = Array.isArray(classesData) ? classesData : [];
+        const branchScope = getSecretaryLockedBranch();
+        const availableClasses = all.filter(c => {
+          const branch = secretaryNormalizeBranch(c.branch || c.branche || c.branchName || c.schoolBranch || '');
+          return !branchScope || branch === branchScope;
+        });
+        if (!availableClasses.length) {
+          select.innerHTML = '<option value="">Aucune classe disponible pour cette branche — vérifiez Gestion Académique</option>';
           select.disabled = true;
           return;
         }
+
         select.disabled = false;
+        const seen = new Set();
         let options = '<option value="">Sélectionner une classe</option>';
-        classesData.sort((a,b)=> (a.name||'').localeCompare(b.name||'')).forEach(c => {
-          options += `<option value="${c.name}">${c.name} (${c.level || 'N/A'})</option>`;
-        });
+        availableClasses.slice().sort((a,b) => String(a.name || a.className || '').localeCompare(String(b.name || b.className || ''), 'fr'))
+          .forEach(c => {
+            const name = c.name || c.className || c.class || c.classe || '';
+            options += `<option value="${name}">${name} (${c.level || c.niveau || 'N/A'})</option>`;
+          });
         select.innerHTML = options;
       }
 
@@ -3436,6 +4369,8 @@ console.log('📈 Total students loaded:', studentsData.length);
             options += `<option value="${c.name}">${c.name} (${c.level || 'N/A'})</option>`;
           });
           select.innerHTML = options;
+          select.onchange = loadReportTeachersForClass;
+          loadReportTeachersForClass();
         }
         
         if (historySelect) {
@@ -3468,13 +4403,9 @@ console.log('📈 Total students loaded:', studentsData.length);
             const classBranchKey = normalizeKey(c.branch || c.branche || c.branchName || c.schoolBranch || '');
             const studentCount = studentsData.filter(s => {
               if (isStudentPendingDeliberationAssignment(s)) return false;
-              const studentClasses = [s.class, s.classe, s.assignedClass, s.classAssigned, s.classeAffectee, s.classes]
-                .flatMap(value => Array.isArray(value) ? value : [value])
-                .map(value => normalizeKey(value))
-                .filter(Boolean);
-              if (!studentClasses.includes(classNameKey)) return false;
-              const studentBranchKey = normalizeKey(s.branch || s.branche || s.branchName || s.schoolBranch || '');
-              return !classBranchKey || !studentBranchKey || studentBranchKey === classBranchKey;
+              // Même règle canonique que la liste des élèves : une fiche ne compte
+              // que dans sa classe actuelle, jamais dans les alias historiques.
+              return secretaryStudentMatchesClass(s, c.name || c.class || c.classe || '', c.branch || c.branche || '');
             }).length;
             const teacherCount = teachersData.filter(t => {
               if (!t.classes) return false;
@@ -3586,9 +4517,18 @@ console.log('📈 Total students loaded:', studentsData.length);
       async function cascadeSecretaryClassRename(classId, oldName, newData) {
         const oldKey = normalizeKey(oldName);
         const newName = String(newData.name || '').trim();
-        const branchKey = normalizeKey(newData.branch || '');
+        const branchKey = secretaryNormalizeBranch(newData.branch || '');
         const year = getActiveSecretarySchoolYear();
         if (!oldKey || !newName) return;
+        const knownClasses = (Array.isArray(allClassesData) && allClassesData.length) ? allClassesData : classesData;
+        const oldNamePeers = knownClasses.filter(record => String(record.id || '') !== String(classId) &&
+          normalizeKey(record.name || record.className || record.class || record.classe || '') === oldKey);
+        const oldNameBranches = new Set(oldNamePeers
+          .map(record => secretaryNormalizeBranch(record.branch || record.branche || record.branchName || record.schoolBranch || ''))
+          .filter(Boolean));
+        oldNameBranches.add(branchKey);
+        const oldNameIsBranchUnique = oldNameBranches.size === 1 &&
+          oldNamePeers.every(record => secretaryNormalizeBranch(record.branch || record.branche || record.branchName || record.schoolBranch || '') === branchKey);
 
         const updates = {};
         const [studentsSnap, usersSnap, inscriptionsSnap] = await Promise.all([
@@ -3599,42 +4539,49 @@ console.log('📈 Total students loaded:', studentsData.length);
 
         studentsSnap.forEach(child => {
           const s = child.val() || {};
-          const sBranch = normalizeKey(s.branch || s.branche || s.branchName || s.schoolBranch || '');
+          const sBranch = secretaryStudentBranch(s);
           const sYear = normalizeSecretarySchoolYear(s.academicYear || s.anneeAcademique || s.schoolYear || s.year || '');
-          if (branchKey && sBranch && sBranch !== branchKey) return;
           if (sYear && year && sYear !== year) return;
 
-          const fields = ['class','classe','className','class_name','assignedClass','classAssigned','classeAffectee','classeAffectée'];
-          const belongsToRenamedClass = fields.some(field => normalizeKey(s[field]) === oldKey) ||
-            (Array.isArray(s.classes) ? s.classes.some(v => normalizeKey(v) === oldKey) : normalizeKey(s.classes) === oldKey);
-          if (belongsToRenamedClass) {
-            updates['students/' + child.key + '/classId'] = classId;
-            updates['students/' + child.key + '/academicYear'] = s.academicYear || year;
-            fields.forEach(field => {
-              if (normalizeKey(s[field]) === oldKey) updates['students/' + child.key + '/' + field] = newName;
-            });
-            if (newData.level) {
-              if (s.level !== undefined) updates['students/' + child.key + '/level'] = newData.level;
-              if (s.niveau !== undefined) updates['students/' + child.key + '/niveau'] = newData.level;
-              if (s.classLevel !== undefined) updates['students/' + child.key + '/classLevel'] = newData.level;
-            }
-            if (branchKey) {
-              if (s.branch !== undefined) updates['students/' + child.key + '/branch'] = newData.branch;
-              if (s.branche !== undefined) updates['students/' + child.key + '/branche'] = newData.branch;
-            }
-          }
+          const fields = ['class','classe','className','class_name','classroom','assignedClass','assignedClasses','classAssigned','classeAffectee','classeAffectée','classeDemandee','classes'];
+          const references = secretaryStudentClassReferences(s);
+          const hasClassId = ['classId','classID','classeId','classeID'].some(field =>
+            [s[field]].flat().some(value => value && [classId,newData.classId].some(id => id && normalizeKey(value) === normalizeKey(id)))
+          );
+          const hasOldName = references.some(reference => normalizeKey(reference.value) === oldKey);
+          const belongsToRenamedClass = hasClassId ||
+            (hasOldName && (sBranch === branchKey || (!sBranch && oldNameIsBranchUnique)));
+          if (!belongsToRenamedClass) return;
 
-          if (Array.isArray(s.classes)) {
-            const arr = s.classes.map(v => normalizeKey(v) === oldKey ? newName : v);
-            if (JSON.stringify(arr) !== JSON.stringify(s.classes)) updates['students/' + child.key + '/classes'] = arr;
-          } else if (normalizeKey(s.classes) === oldKey) {
-            updates['students/' + child.key + '/classes'] = newName;
+          // Le renommage est atomique : tous les alias d'une fiche qui appartient
+          // à cette classe reçoivent le même nom et le même ID. Ne jamais réécrire
+          // un tableau "classes" d'un élève d'une autre branche.
+          fields.forEach(field => {
+            updates['students/' + child.key + '/' + field] =
+              (field === 'classes' || field === 'assignedClasses') ? [newName] : newName;
+          });
+          ['classId','classID','classeId','classeID'].forEach(field => {
+            updates['students/' + child.key + '/' + field] = classId;
+          });
+          updates['students/' + child.key + '/academicYear'] = s.academicYear || year;
+          if (newData.level) {
+            ['level','niveau','classLevel'].forEach(field => {
+              if (s[field] !== undefined) updates['students/' + child.key + '/' + field] = newData.level;
+            });
+          }
+          if (branchKey) {
+            ['branch','branche','branchName','schoolBranch'].forEach(field => {
+              updates['students/' + child.key + '/' + field] = branchKey;
+            });
           }
         });
 
         usersSnap.forEach(child => {
           const u = child.val() || {};
           if (u.role !== 'teacher') return;
+          const teacherBranch = secretaryNormalizeBranch(u.branch || u.branche || u.branchName || u.schoolBranch || '');
+          if (teacherBranch && teacherBranch !== branchKey) return;
+          if (!teacherBranch && !oldNameIsBranchUnique) return;
           if (Array.isArray(u.classes)) {
             const arr = u.classes.map(v => normalizeKey(v) === oldKey ? newName : v);
             if (JSON.stringify(arr) !== JSON.stringify(u.classes)) updates['users/' + child.key + '/classes'] = arr;
@@ -3647,9 +4594,13 @@ console.log('📈 Total students loaded:', studentsData.length);
 
         inscriptionsSnap.forEach(child => {
           const i = child.val() || {};
-          const iBranch = normalizeKey(i.branch || i.branche || '');
+          const iBranch = secretaryNormalizeBranch(i.branch || i.branche || i.branchName || i.schoolBranch || '');
           const iYear = normalizeSecretarySchoolYear(i.academicYear || i.anneeAcademique || i.schoolYear || i.year || '');
-          if (branchKey && iBranch && iBranch !== branchKey) return;
+          const hasClassId = [i.classId,i.classID,i.classeId,i.classeID].some(value =>
+            value && [classId,newData.classId].some(id => id && normalizeKey(value) === normalizeKey(id))
+          );
+          if (iBranch && iBranch !== branchKey && !hasClassId) return;
+          if (!iBranch && !hasClassId && !oldNameIsBranchUnique) return;
           if (iYear && year && iYear !== year) return;
           ['class','classe','assignedClass','classAssigned','classeAffectee'].forEach(field => {
             if (normalizeKey(i[field]) === oldKey) updates['inscriptions-scolaires/' + child.key + '/' + field] = newName;
@@ -3744,35 +4695,14 @@ console.log('📈 Total students loaded:', studentsData.length);
       }
 
       function renderAcademicManagementClasses() {
-        const container = document.getElementById('academicManagementClassesList');
-        if (!container) return;
-
-        if (!classesData || classesData.length === 0) {
-          container.innerHTML = '<div class="text-muted">No classes found in /classes.</div>';
-          return;
-        }
-
-        let html = '<div class="table-responsive"><table class="table table-sm table-hover align-middle"><thead><tr><th>ID</th><th>Name</th><th>Level</th><th>Branch</th></tr></thead><tbody>';
-        classesData
-          .slice()
-          .filter(c => {
-            if (!selectedBranchConfig) return true;
-            return normalizeKey(c.branch || c.branche) === selectedBranchConfig;
-          })
-          .sort((a, b) => (a.name || '').localeCompare(b.name || ''))
-          .forEach(c => {
-            const uid = c.id || c.classId || '--';
-            html += `<tr>
-              <td><code>${uid}</code></td>
-              <td>${c.name || '--'}</td>
-              <td>${c.level || '--'}</td>
-              <td>${c.branch || '--'}</td>
-            </tr>`;
-          });
-        html += '</tbody></table></div>';
-        container.innerHTML = html;
+        const container = document.getElementById('academicManagementClassesList'); if (!container) return;
+        const source = Array.isArray(allClassesData) && allClassesData.length ? allClassesData : (classesData || []);
+        const rows = source.slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'fr', { numeric: true }));
+        if (!rows.length) { container.innerHTML = '<div class="text-muted">Aucune classe trouvée dans Firebase (/classes).</div>'; return; }
+        let html = '<div class="table-responsive"><table class="table table-sm table-hover align-middle"><thead><tr><th>ID Firebase</th><th>Classe</th><th>Niveau</th><th>Branche</th><th>Année</th><th>Action</th></tr></thead><tbody>';
+        rows.forEach(c => { const id = String(c.id || c.classId || ''); const name = String(c.name || c.className || c.class || c.classe || '--'); const year = normalizeSecretarySchoolYear(c.academicYear || c.anneeAcademique || c.schoolYear || c.year || '') || 'Année non définie'; const safeId = id.replace(/'/g, '\\u0027'); html += '<tr><td><code>' + id + '</code></td><td>' + name + '</td><td>' + (c.level || '--') + '</td><td>' + secretaryBranchLabel(getSecretaryClassBranch(c)) + '</td><td>' + year + '</td><td>' + (id ? '<button type="button" class="btn btn-sm btn-outline-danger" onclick="deleteClass(\'' + safeId + '\')"><i class="bi bi-trash"></i> Supprimer</button>' : '<span class="text-muted">ID absent</span>') + '</td></tr>'; });
+        html += '</tbody></table></div>'; container.innerHTML = html;
       }
-
       async function saveAcademicManagementClass(event) {
         event.preventDefault();
 
@@ -3852,7 +4782,6 @@ console.log('📈 Total students loaded:', studentsData.length);
           console.error('❌ Conteneur classStudentsList non trouvé');
           return;
         }
-        const normalizedClass = normalizeKey(className);
         const normalizedBranch = normalizeKey(branchName);
 
         console.log('📚 Recherche élèves pour classe:', className, 'branche:', branchName);
@@ -3860,16 +4789,14 @@ console.log('📈 Total students loaded:', studentsData.length);
         
         currentClassStudents = studentsData.filter(s => {
           if (isStudentPendingDeliberationAssignment(s)) return false;
-          const classValues = [s.class, s.classe, s.assignedClass, s.classAssigned, s.classeAffectee, s.classes]
-            .flatMap(value => Array.isArray(value) ? value : [value])
-            .map(value => normalizeKey(value))
-            .filter(Boolean);
-          const studentBranch = normalizeKey(s.branch || s.branche || s.branchName || s.schoolBranch || '');
-          const classMatch = classValues.includes(normalizedClass);
-          // Les anciennes fiches peuvent avoir la branche vide ou dans un ancien champ.
-          // Dans ce cas, ne pas masquer l'élève si la classe correspond : il sera affiché
-          // avec sa branche disponible et pourra être corrigé ensuite.
-          const branchMatch = normalizedBranch ? (!studentBranch || studentBranch === normalizedBranch) : true;
+          const studentBranch = secretaryStudentBranch(s);
+          const classMatch = secretaryStudentMatchesClass(s, className, branchName);
+          // Une classe homonyme d'une autre branche ne doit jamais récupérer cet élève.
+          // secretaryStudentBranch() tente de déduire la branche depuis une référence de classe unique.
+          // Si la branche reste vide ou ambiguë, on exclut l'élève plutôt que de l'afficher dans plusieurs branches.
+          const branchMatch = normalizedBranch
+            ? studentBranch === secretaryNormalizeBranch(normalizedBranch)
+            : true;
           return classMatch && branchMatch;
         });
         
@@ -3906,8 +4833,8 @@ console.log('📈 Total students loaded:', studentsData.length);
         // First, apply branch filter if selected
         if (branchFilter) {
           filteredStudents = filteredStudents.filter(s => {
-            const studentBranch = normalizeKey(s.branch || s.branche || s.branchName || s.schoolBranch || '');
-            return studentBranch === normalizeKey(branchFilter);
+            const studentBranch = secretaryStudentBranch(s);
+            return studentBranch === secretaryNormalizeBranch(branchFilter);
           });
         }
 
@@ -3917,8 +4844,8 @@ console.log('📈 Total students loaded:', studentsData.length);
           const teacher = teachersData.find(t => t.uid === currentSelectedTeacherForAssignment || t.id === currentSelectedTeacherForAssignment);
           if (teacher && teacher.branch && teacher.branch.trim()) {
             filteredStudents = filteredStudents.filter(s => {
-              const studentBranch = normalizeKey(s.branch || s.branche || s.branchName || s.schoolBranch || '');
-              return !studentBranch || studentBranch === normalizeKey(teacher.branch);
+              const studentBranch = secretaryStudentBranch(s);
+              return !studentBranch || studentBranch === secretaryNormalizeBranch(teacher.branch);
             });
           }
         }
@@ -3956,7 +4883,6 @@ console.log('📈 Total students loaded:', studentsData.length);
           showNotification('Élève introuvable', 'warning');
           return;
         }
-
         const modalEl = document.getElementById('studentTransferModal');
         const idEl = document.getElementById('transferStudentId');
         const branchEl = document.getElementById('transferBranch');
@@ -3966,123 +4892,452 @@ console.log('📈 Total students loaded:', studentsData.length);
         const labelEl = document.getElementById('studentTransferStudentLabel');
         if (!modalEl || !idEl || !branchEl || !classEl || !yearEl) return;
 
-        const currentBranch = normalizeKey(student.branch || student.branche || student.branchName || student.schoolBranch || '');
-        const currentClass = student.class || student.classes?.[0] || student.classe || '';
-        const currentYear = student.academicYear || student.schoolYear || student.anneeScolaire || student.year || '';
+        const allowedBranches = getSecretaryTransferBranches();
+        const currentBranch = getSecretaryClassBranch(student);
+        const currentClass = getSecretaryStudentClass(student);
+        const currentYear = student.academicYear || student.anneeAcademique || student.schoolYear || '';
 
         idEl.value = student.id;
-        labelEl.textContent = `${student.name || 'Élève'} · Classe actuelle : ${currentClass || '--'} · Branche : ${currentBranch || '--'}`;
-        branchEl.value = currentBranch;
-        reasonEl.value = '';
+        if (labelEl) labelEl.textContent = (student.name || 'Élève') + ' · Classe actuelle : ' + (currentClass || '--') + ' · Branche : ' + (currentBranch || '--');
+        if (reasonEl) reasonEl.value = '';
 
-        const years = ['2025-2026', '2026-2027', '2027-2028'];
-        if (currentYear && !years.includes(currentYear)) years.unshift(currentYear);
-        yearEl.innerHTML = years.map(y => `<option value="${y}">${y}</option>`).join('');
-        if (currentYear) yearEl.value = currentYear;
-
+        branchEl.innerHTML = allowedBranches.map(b => '<option value="' + b + '">' + secretaryBranchLabel(b) + '</option>').join('');
+        branchEl.value = allowedBranches.includes(currentBranch) ? currentBranch : (allowedBranches[0] || '');
+        branchEl.onchange = function(){ populateTransferClassSelect(currentClass); };
         populateTransferClassSelect(currentClass);
-        const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
-        modal.show();
+        yearEl.innerHTML = getSecretaryYearOptions(currentYear);
+
+        bootstrap.Modal.getOrCreateInstance(modalEl).show();
       }
 
-      // Les classes proposées sont toujours celles créées dans Gestion des Classes
-      // et appartenant à la branche choisie.
       function populateTransferClassSelect(preferredClass = '') {
         const branchEl = document.getElementById('transferBranch');
         const classEl = document.getElementById('transferClass');
         if (!branchEl || !classEl) return;
-
-        const branch = normalizeKey(branchEl.value || '');
-        const available = (classesData || []).filter(c => {
-          const cb = normalizeKey(c.branch || c.branche || c.branchName || '');
-          return !branch || cb === branch;
-        }).sort((a, b) => (a.name || '').localeCompare(b.name || '', undefined, { numeric: true }));
-
-        if (!available.length) {
-          classEl.innerHTML = '<option value="">Aucune classe créée pour cette branche</option>';
-          classEl.disabled = true;
-          return;
-        }
-
-        classEl.disabled = false;
-        classEl.innerHTML = '<option value="">Choisir la classe</option>' + available.map(c => {
-          const name = c.name || c.class || c.classe || '';
-          const level = c.level ? ` · ${c.level}` : '';
-          return `<option value="${name}">${name}${level}</option>`;
-        }).join('');
-
-        if (preferredClass && available.some(c => normalizeKey(c.name || c.class || c.classe) === normalizeKey(preferredClass))) {
-          classEl.value = preferredClass;
-        }
+        const branch = secretaryNormalizeBranch(branchEl.value || '');
+        classEl.innerHTML = getSecretaryClassOptions(branch, preferredClass);
+        classEl.disabled = !classEl.options.length || (classEl.options.length === 1 && !classEl.options[0].value);
       }
 
       async function confirmStudentTransfer() {
         const studentId = document.getElementById('transferStudentId')?.value;
-        const newBranch = normalizeKey(document.getElementById('transferBranch')?.value || '');
+        const newBranch = secretaryNormalizeBranch(document.getElementById('transferBranch')?.value || '');
         const newClass = (document.getElementById('transferClass')?.value || '').trim();
         const academicYear = (document.getElementById('transferAcademicYear')?.value || '').trim();
         const reason = (document.getElementById('transferReason')?.value || '').trim();
         const student = (studentsData || []).find(s => s.id === studentId);
 
         if (!student) return showNotification('Élève introuvable', 'danger');
+        const allowedBranches = getSecretaryTransferBranches().map(secretaryNormalizeBranch);
         if (!newBranch || !newClass || !academicYear) {
           return showNotification('Branche, classe et année académique sont obligatoires.', 'warning');
         }
+        if (allowedBranches.length && !allowedBranches.includes(newBranch)) {
+          return showNotification('Branche de destination invalide.', 'danger');
+        }
 
         const targetClass = (classesData || []).find(c =>
-          normalizeKey(c.name || c.class || c.classe || '') === normalizeKey(newClass) &&
-          normalizeKey(c.branch || c.branche || c.branchName || '') === newBranch
+          secretaryNormalizeBranch(c.branch || c.branche || c.branchName || c.schoolBranch || '') === newBranch &&
+          secretaryNormalizeBranch(c.name || c.className || c.class || c.classe || c.id || '') === secretaryNormalizeBranch(newClass)
         );
-        if (!targetClass) {
-          return showNotification("La classe choisie n’existe pas dans cette branche.", 'danger');
+        if (!targetClass) return showNotification('La classe choisie n’existe pas dans cette branche.', 'danger');
+
+        const oldBranch = getSecretaryClassBranch(student);
+        const oldClass = getSecretaryStudentClass(student);
+        if (oldBranch === newBranch && secretaryNormalizeBranch(oldClass) === secretaryNormalizeBranch(newClass)) {
+          return showNotification('L’élève est déjà dans cette classe et cette branche.', 'info');
         }
 
-        const oldBranch = normalizeKey(student.branch || student.branche || student.branchName || student.schoolBranch || '');
-        const oldClass = student.class || student.classes?.[0] || student.classe || '';
-        if (oldBranch === newBranch && normalizeKey(oldClass) === normalizeKey(newClass)) {
-          return showNotification("L’élève est déjà dans cette classe et cette branche.", 'info');
-        }
-
-        const confirmed = window.confirm(
-          `Confirmer le transfert de ${student.name || 'cet élève'} ?\\n\\n` +
-          `${oldClass || '--'} (${oldBranch || '--'}) → ${newClass} (${newBranch})\\n` +
-          `Année : ${academicYear}`
-        );
-        if (!confirmed) return;
+        if (!window.confirm(
+          'Confirmer le transfert de ' + (student.name || 'cet élève') + ' ?\n\n' +
+          (oldClass || '--') + ' (' + (oldBranch || '--') + ') → ' + newClass + ' (' + newBranch + ')\n' +
+          'Année : ' + academicYear
+        )) return;
 
         const now = new Date().toISOString();
         const updates = {};
-        updates[`students/${studentId}/branch`] = newBranch;
-        updates[`students/${studentId}/branche`] = newBranch;
-        updates[`students/${studentId}/class`] = newClass;
-        updates[`students/${studentId}/classes`] = [newClass];
-        updates[`students/${studentId}/academicYear`] = academicYear;
-        updates[`students/${studentId}/schoolYear`] = academicYear;
-        updates[`students/${studentId}/updatedAt`] = now;
+        secretaryAddCanonicalClassUpdates(updates, studentId, newClass, newBranch, academicYear);
 
         const transferRef = database.ref('studentTransfers').push();
-        updates[`studentTransfers/${transferRef.key}`] = {
-          studentId,
+        updates['studentTransfers/' + transferRef.key] = {
+          studentId: studentId,
           studentName: student.name || '',
           fromBranch: oldBranch,
           fromClass: oldClass,
           toBranch: newBranch,
           toClass: newClass,
-          academicYear,
-          reason,
+          academicYear: academicYear,
+          reason: reason,
           transferredAt: now,
           transferredBy: currentUserId || currentUser?.uid || ''
         };
 
+        const linked = (inscriptionsData || []).filter(i =>
+          i.studentId === studentId ||
+          ((i.nomPrenom || '').trim().toLowerCase() === (student.name || '').trim().toLowerCase() &&
+           (!i.dateNaissance || !student.dob || i.dateNaissance === student.dob))
+        );
+        linked.forEach(i => {
+          const history = Array.isArray(i.transferHistory) ? i.transferHistory : [];
+          const base = 'inscriptions-scolaires/' + i.id + '/';
+          updates[base + 'studentId'] = studentId;
+          updates[base + 'branche'] = newBranch;
+          updates[base + 'branch'] = newBranch;
+          updates[base + 'classe'] = newClass;
+          updates[base + 'class'] = newClass;
+          updates[base + 'anneeAcademique'] = academicYear;
+          updates[base + 'academicYear'] = academicYear;
+          updates[base + 'transferHistory'] = history.concat([{
+            from: { branch: oldBranch, class: oldClass, academicYear: student.academicYear || student.anneeAcademique || '' },
+            to: { branch: newBranch, class: newClass, academicYear: academicYear },
+            reason: reason,
+            date: now,
+            by: currentUser?.email || 'Secrétariat'
+          }]);
+        });
+
         try {
           await database.ref().update(updates);
           bootstrap.Modal.getOrCreateInstance(document.getElementById('studentTransferModal')).hide();
-          showNotification(`Transfert réussi : ${student.name || 'élève'} → ${newClass} (${newBranch})`, 'success');
+          showNotification('Transfert réussi : ' + (student.name || 'élève') + ' → ' + newClass + ' (' + newBranch + ')', 'success');
           selectedClassStudentIds = selectedClassStudentIds.filter(id => id !== studentId);
-          loadStudentsForClass(selectedClassName, selectedClassBranch);
+          if (selectedClassName) loadStudentsForClass(selectedClassName, selectedClassBranch);
+          renderEnrolledStudents();
         } catch (error) {
           console.error('Erreur transfert élève:', error);
           showNotification('Erreur lors du transfert : ' + (error.message || error), 'danger');
+        }
+      }
+
+      function getSelectedSecretaryStudents() {
+        return Array.from(secretaryStudentSelection)
+          .map(id => studentsData.find(student => String(student.id) === id && !student._registrationOnly))
+          .filter(Boolean);
+      }
+
+      function openSecretaryStudentBulkModal(mode) {
+        const selected = getSelectedSecretaryStudents();
+        if (!selected.length) {
+          showNotification('Sélectionnez au moins une fiche élève.', 'warning');
+          return;
+        }
+        if (mode !== 'class' && mode !== 'transfer') return;
+
+        const branches = Array.from(new Set(selected
+          .map(student => secretaryNormalizeBranch(student.branch || student.branche || student.branchName || student.schoolBranch || ''))
+          .filter(Boolean)));
+        if (mode === 'class' && branches.length !== 1) {
+          showNotification('Pour changer uniquement la classe, sélectionnez des élèves de la même branche. Utilisez « Transférer » pour changer de branche.', 'warning');
+          return;
+        }
+
+        secretaryStudentBulkMode = mode;
+        const title = document.getElementById('secretaryStudentBulkTitle');
+        const summary = document.getElementById('secretaryStudentBulkSummary');
+        const branchWrap = document.getElementById('secretaryStudentBulkBranchWrap');
+        const yearWrap = document.getElementById('secretaryStudentBulkYearWrap');
+        const reasonWrap = document.getElementById('secretaryStudentBulkReasonWrap');
+        const branchSelect = document.getElementById('secretaryStudentBulkBranch');
+        const yearSelect = document.getElementById('secretaryStudentBulkYear');
+        const reasonInput = document.getElementById('secretaryStudentBulkReason');
+        const error = document.getElementById('secretaryStudentBulkError');
+        if (!title || !summary || !branchWrap || !yearWrap || !reasonWrap || !branchSelect || !yearSelect || !reasonInput || !error) {
+          showNotification('Le formulaire d’action groupée est indisponible.', 'danger');
+          return;
+        }
+
+        title.textContent = mode === 'class' ? 'Changer la classe' : 'Transférer les élèves';
+        summary.textContent = mode === 'class'
+          ? 'Nouvelle classe pour ' + selected.length + ' élève(s) de la branche ' + secretaryBranchLabel(branches[0]) + '.'
+          : 'Nouvelle branche et classe pour ' + selected.length + ' élève(s). Le transfert sera ajouté à leur historique.';
+        branchWrap.classList.toggle('d-none', mode === 'class');
+        yearWrap.classList.toggle('d-none', mode === 'class');
+        reasonWrap.classList.toggle('d-none', mode !== 'transfer');
+        reasonInput.value = '';
+        error.textContent = '';
+
+        const allowedBranches = getSecretaryTransferBranches().map(secretaryNormalizeBranch);
+        const defaultBranch = mode === 'class'
+          ? branches[0]
+          : (branches.length === 1 && allowedBranches.includes(branches[0])
+            ? branches[0]
+            : (allowedBranches.includes(getSecretaryProfileBranch()) ? getSecretaryProfileBranch() : allowedBranches[0]));
+        branchSelect.innerHTML = (mode === 'class' ? [defaultBranch] : allowedBranches)
+          .map(branch => '<option value="' + branch + '">' + secretaryBranchLabel(branch) + '</option>')
+          .join('');
+        branchSelect.value = defaultBranch || '';
+
+        const activeYear = getActiveSecretarySchoolYear();
+        yearSelect.innerHTML = getSecretaryYearOptions(activeYear);
+        yearSelect.value = activeYear;
+        populateSecretaryStudentBulkClassSelect();
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('secretaryStudentBulkModal')).show();
+      }
+
+      function populateSecretaryStudentBulkClassSelect() {
+        const branch = secretaryNormalizeBranch(document.getElementById('secretaryStudentBulkBranch')?.value || '');
+        const year = String(document.getElementById('secretaryStudentBulkYear')?.value || '').trim();
+        const classSelect = document.getElementById('secretaryStudentBulkClass');
+        if (!classSelect) return;
+        const previous = classSelect.value;
+        const rows = getSecretaryClassesForYear(year, branch).filter(record => getSecretaryClassBranch(record) === branch);
+        classSelect.innerHTML = '<option value="">-- Classe --</option>';
+        rows.forEach(record => {
+          const name = String(record.name || record.className || record.class || record.classe || '').trim();
+          if (!name) return;
+          const option = document.createElement('option');
+          option.value = name;
+          option.textContent = name + (record.level ? ' · ' + record.level : '');
+          classSelect.appendChild(option);
+        });
+        classSelect.value = rows.some(record =>
+          normalizeKey(record.name || record.className || record.class || record.classe || '') === normalizeKey(previous)
+        ) ? previous : '';
+        classSelect.disabled = classSelect.options.length <= 1;
+      }
+
+      function appendSecretaryBulkEnrollmentClassUpdates(updates, studentIds, className, classId, branchName, classLevel, activeYear, enrollmentRecords) {
+        const activeYearKey = normalizeSecretarySchoolYear(activeYear);
+        const linkedByStudent = new Map(studentIds.map(id => [String(id), []]));
+        enrollmentRecords.forEach(record => {
+          const enrollment = record.data || {};
+          const linkedId = String(enrollment.studentId || enrollment.studentUid || enrollment.student_id || enrollment.eleveId || enrollment.eleve_id || '').trim();
+          if (linkedByStudent.has(linkedId)) {
+            linkedByStudent.get(linkedId).push({
+              id: record.id,
+              enrollment,
+              yearKey: normalizeSecretarySchoolYear(enrollment.academicYear || enrollment.schoolYear || enrollment.anneeScolaire || enrollment.anneeAcademique || enrollment.year || enrollment.annee || '')
+            });
+          }
+        });
+
+        studentIds.forEach(id => {
+          const linked = linkedByStudent.get(String(id)) || [];
+          const active = linked.filter(item => item.yearKey && item.yearKey === activeYearKey);
+          const dated = linked.filter(item => item.yearKey);
+          const legacy = linked.filter(item => !item.yearKey);
+          const targets = active.length ? active : (!dated.length && legacy.length === 1 ? legacy : []);
+          if (!targets.length && linked.length) {
+            console.warn('Classe groupée mise à jour sans modifier les inscriptions ambiguës.', { studentId: id, activeYear: activeYearKey, linked: linked.map(item => ({ id: item.id, year: item.yearKey || 'sans année' })) });
+          }
+          targets.forEach(item => {
+            const base = 'inscriptions-scolaires/' + item.id + '/';
+            ['class','classe','classes','className','class_name','classroom','classAssigned','assignedClass','classeAffectee','classeDemandee'].forEach(field => {
+              updates[base + field] = field === 'classes' ? [className] : className;
+            });
+            updates[base + 'assignedClasses'] = [className];
+            ['classId','classID','classeId','classeID'].forEach(field => { updates[base + field] = classId; });
+            ['branch','branche','branchName','schoolBranch'].forEach(field => { updates[base + field] = branchName; });
+            ['level','niveau','classLevel'].forEach(field => { updates[base + field] = classLevel; });
+            updates[base + 'updatedAt'] = new Date().toISOString();
+          });
+        });
+      }
+
+      async function confirmSecretaryStudentBulkAction() {
+        if (secretaryStudentBulkBusy) return;
+        const selected = getSelectedSecretaryStudents();
+        if (!selected.length) {
+          showNotification('Aucune fiche élève valide n’est sélectionnée.', 'warning');
+          return;
+        }
+        const branch = secretaryNormalizeBranch(document.getElementById('secretaryStudentBulkBranch')?.value || '');
+        const className = String(document.getElementById('secretaryStudentBulkClass')?.value || '').trim();
+        const academicYear = String(document.getElementById('secretaryStudentBulkYear')?.value || '').trim();
+        const reason = String(document.getElementById('secretaryStudentBulkReason')?.value || '').trim();
+        const error = document.getElementById('secretaryStudentBulkError');
+        const confirmButton = document.getElementById('secretaryStudentBulkConfirm');
+        if (error) error.textContent = '';
+        if (!branch || !className || !academicYear) {
+          if (error) error.textContent = 'Branche, classe et année académique sont obligatoires.';
+          return;
+        }
+        if (secretaryStudentBulkMode === 'class') {
+          const sourceBranches = new Set(selected.map(student =>
+            secretaryNormalizeBranch(student.branch || student.branche || student.branchName || student.schoolBranch || '')
+          ));
+          if (sourceBranches.size !== 1 || !sourceBranches.has(branch)) {
+            if (error) error.textContent = 'Le changement de classe doit rester dans la branche actuelle de tous les élèves sélectionnés.';
+            return;
+          }
+        } else if (secretaryStudentBulkMode === 'transfer' && !getSecretaryTransferBranches().map(secretaryNormalizeBranch).includes(branch)) {
+          if (error) error.textContent = 'La branche de destination est invalide.';
+          return;
+        } else if (secretaryStudentBulkMode !== 'transfer') {
+          if (error) error.textContent = 'Type d’action groupée invalide.';
+          return;
+        }
+
+        const targetClass = getSecretaryClassesForYear(academicYear, branch).find(record =>
+          getSecretaryClassBranch(record) === branch &&
+          normalizeKey(record.name || record.className || record.class || record.classe || '') === normalizeKey(className)
+        );
+        if (!targetClass) {
+          if (error) error.textContent = 'La classe choisie n’existe pas pour cette branche et cette année.';
+          return;
+        }
+
+        const changed = selected.filter(student =>
+          getSecretaryClassBranch(student) !== branch ||
+          normalizeKey(getSecretaryStudentClass(student)) !== normalizeKey(className) ||
+          normalizeSecretarySchoolYear(student.academicYear || student.anneeAcademique || student.schoolYear || student.year || '') !== normalizeSecretarySchoolYear(academicYear)
+        );
+        if (!changed.length) {
+          if (error) error.textContent = 'Les élèves sélectionnés sont déjà dans cette branche, cette classe et cette année.';
+          return;
+        }
+        const isTransfer = secretaryStudentBulkMode === 'transfer';
+        const actionLabel = isTransfer ? 'transférer' : 'changer la classe de';
+        if (!window.confirm(
+          'Confirmer l’action pour ' + changed.length + ' élève(s) ?\n\n' +
+          'Vous allez ' + actionLabel + ' :\n' +
+          changed.map(student => (student.name || 'Élève') + ' — ' + (getSecretaryStudentClass(student) || '--') + ' (' + (getSecretaryClassBranch(student) || '--') + ')').join('\n') +
+          '\n\nDestination : ' + className + ' (' + branch + ')\nAnnée : ' + academicYear +
+          (isTransfer ? '\nMotif : ' + (reason || 'Non précisé') : '')
+        )) return;
+
+        secretaryStudentBulkBusy = true;
+        if (confirmButton) confirmButton.disabled = true;
+        let updateSucceeded = false;
+        try {
+          const updates = {};
+          const classLevel = targetClass.level || targetClass.niveau || '';
+          changed.forEach(student => {
+            const id = String(student.id);
+            const oldBranch = getSecretaryClassBranch(student);
+            const oldClass = getSecretaryStudentClass(student);
+            secretaryAddCanonicalClassUpdates(updates, id, className, branch, academicYear);
+            ['level','niveau','classLevel'].forEach(field => { updates['students/' + id + '/' + field] = classLevel; });
+            if (isTransfer) {
+              const transferRef = database.ref('studentTransfers').push();
+              updates['studentTransfers/' + transferRef.key] = {
+                studentId: id,
+                studentName: student.name || '',
+                fromBranch: oldBranch,
+                fromClass: oldClass,
+                toBranch: branch,
+                toClass: className,
+                academicYear,
+                reason,
+                transferredAt: new Date().toISOString(),
+                transferredBy: currentUserId || currentUser?.uid || ''
+              };
+            }
+          });
+
+          const enrollmentSnapshot = await database.ref('inscriptions-scolaires').once('value');
+          const enrollmentRecords = [];
+          enrollmentSnapshot.forEach(child => enrollmentRecords.push({ id: child.key, data: child.val() || {} }));
+          if (isTransfer) {
+            changed.forEach(student => {
+              const id = String(student.id);
+              const linked = enrollmentRecords.filter(enrollment => {
+                const linkedId = String(enrollment.data.studentId || enrollment.data.studentUid || enrollment.data.student_id || enrollment.data.eleveId || enrollment.data.eleve_id || '').trim();
+                const sameName = String(enrollment.data.nomPrenom || enrollment.data.name || '').trim().toLowerCase() === String(student.name || '').trim().toLowerCase();
+                const birthMatches = !enrollment.data.dateNaissance || !student.dob || enrollment.data.dateNaissance === student.dob;
+                return linkedId === id || (sameName && birthMatches);
+              });
+              linked.forEach(enrollment => {
+                const base = 'inscriptions-scolaires/' + enrollment.id + '/';
+                const history = Array.isArray(enrollment.data.transferHistory) ? enrollment.data.transferHistory : [];
+                updates[base + 'studentId'] = id;
+                updates[base + 'branche'] = branch;
+                updates[base + 'branch'] = branch;
+                updates[base + 'classe'] = className;
+                updates[base + 'class'] = className;
+                updates[base + 'anneeAcademique'] = academicYear;
+                updates[base + 'academicYear'] = academicYear;
+                updates[base + 'transferHistory'] = history.concat([{
+                  from: { branch: getSecretaryClassBranch(student), class: getSecretaryStudentClass(student), academicYear: student.academicYear || student.anneeAcademique || '' },
+                  to: { branch, class: className, academicYear },
+                  reason,
+                  date: new Date().toISOString(),
+                  by: currentUser?.email || 'Secrétariat'
+                }]);
+              });
+            });
+          } else {
+            appendSecretaryBulkEnrollmentClassUpdates(
+              updates,
+              changed.map(student => String(student.id)),
+              className,
+              targetClass.id || targetClass.classId || className,
+              branch,
+              classLevel,
+              academicYear,
+              enrollmentRecords
+            );
+          }
+
+          await database.ref().update(updates);
+          updateSucceeded = true;
+        } catch (bulkError) {
+          console.error('Erreur action groupée élèves:', bulkError);
+          if (error) error.textContent = 'Échec de l’action : ' + (bulkError?.message || bulkError);
+          showNotification('Échec de l’action groupée : ' + (bulkError?.message || bulkError), 'danger');
+        } finally {
+          secretaryStudentBulkBusy = false;
+          if (confirmButton) confirmButton.disabled = false;
+        }
+        if (!updateSucceeded) return;
+        secretaryStudentSelection.clear();
+        bootstrap.Modal.getOrCreateInstance(document.getElementById('secretaryStudentBulkModal')).hide();
+        showNotification(isTransfer
+          ? changed.length + ' élève(s) transféré(s), historique enregistré.'
+          : 'Classe modifiée pour ' + changed.length + ' élève(s).', 'success');
+        try {
+          loadStudents(currentUser?.uid);
+          renderEnrolledStudents();
+        } catch (refreshError) {
+          console.error('Action groupée enregistrée, mais actualisation de la liste impossible:', refreshError);
+          showNotification('Les modifications sont enregistrées, mais la liste n’a pas pu être actualisée. Rechargez la page.', 'warning');
+        }
+      }
+
+      async function deleteSelectedSecretaryStudents() {
+        if (secretaryStudentBulkBusy) return;
+        const selected = getSelectedSecretaryStudents();
+        if (!selected.length) {
+          showNotification('Sélectionnez au moins une fiche élève à placer dans la Corbeille.', 'warning');
+          return;
+        }
+        if (!window.confirm(
+          'Placer ' + selected.length + ' fiche(s) élève(s) dans la Corbeille ?\n\n' +
+          selected.map(student => student.name || student.id).join('\n') +
+          '\n\nLes fiches pourront être restaurées depuis la Corbeille.'
+        )) return;
+
+        secretaryStudentBulkBusy = true;
+        try {
+          let moved = 0;
+          const failures = [];
+          for (const student of selected) {
+            try {
+              const didMove = await moveToSecretaryTrash('students', student.id, {
+                source: 'students-bulk',
+                reason: 'Suppression groupée depuis la gestion des élèves',
+                label: student.name || student.id
+              });
+              if (!didMove) throw new Error('Fiche élève introuvable.');
+              secretaryStudentSelection.delete(String(student.id));
+              moved++;
+            } catch (deleteError) {
+              failures.push((student.name || student.id) + ': ' + (deleteError?.message || deleteError));
+              console.error('Erreur suppression groupée élève:', student.id, deleteError);
+            }
+          }
+          showNotification(
+            moved + ' fiche(s) placée(s) dans la Corbeille.' + (failures.length ? ' Échecs : ' + failures.slice(0, 3).join(' · ') : ''),
+            failures.length ? (moved ? 'warning' : 'danger') : 'success'
+          );
+          try {
+            loadStudents(currentUser?.uid);
+          } catch (refreshError) {
+            console.error('Suppression groupée effectuée, mais actualisation de la liste impossible:', refreshError);
+            showNotification('La suppression est effectuée, mais la liste n’a pas pu être actualisée. Rechargez la page.', 'warning');
+          }
+        } finally {
+          secretaryStudentBulkBusy = false;
         }
       }
 
@@ -4112,28 +5367,44 @@ console.log('📈 Total students loaded:', studentsData.length);
         }
 
         const teacherName = teacher.name || 'Unknown';
-        const teacherClass = normalizeKey(teacher.class || teacher.classes || teacher.classe);
-        const teacherBranch = normalizeKey(teacher.branch || teacher.branche || teacher.branchName || teacher.schoolBranch);
+        const teacherBranch = secretaryNormalizeBranch(teacher.branch || teacher.branche || teacher.branchName || teacher.schoolBranch || '');
+        const targetClassName = String(selectedClassName || '').trim();
+        const targetBranch = secretaryNormalizeBranch(selectedClassBranch || '');
+        const teacherClassValues = [];
+        const addTeacherClass = value => {
+          if (Array.isArray(value)) { value.forEach(addTeacherClass); return; }
+          if (value && typeof value === 'object') {
+            addTeacherClass(value.name || value.className || value.class || value.classe || value.id || '');
+            return;
+          }
+          String(value || '').split(',').map(v => v.trim()).filter(Boolean).forEach(v => {
+            if (!teacherClassValues.some(existing => normalizeKey(existing) === normalizeKey(v))) teacherClassValues.push(v);
+          });
+        };
+        ['class','classes','classe','className','class_name','classroom'].forEach(key => addTeacherClass(teacher[key]));
+        const teacherCanTeachTargetClass = !teacherClassValues.length ||
+          teacherClassValues.some(value => normalizeKey(value) === normalizeKey(targetClassName));
 
-        // Compter les élèves déjà assignés à cet enseignant (dans la même branche)
-        const alreadyAssignedCount = studentsData.filter(s => {
-          const studentBranch = normalizeKey(s.branch || s.branche || s.branchName || s.schoolBranch);
-          return s.teacherId === teacherId && studentBranch === teacherBranch;
-        }).length;
+        // Compter les élèves déjà assignés à cet enseignant dans la branche concernée.
+        const alreadyAssignedCount = studentsData.filter(s =>
+          String(s.teacherId || '') === String(teacherId) &&
+          (!teacherBranch || secretaryStudentBranch(s) === teacherBranch)
+        ).length;
 
-        // Validate that teacher can be assigned to selected students
+        // Valider chaque élève contre la classe et la branche réellement ouvertes,
+        // pas contre une ancienne valeur d'alias ni contre une classe homonyme.
         const invalidStudents = [];
         const validStudents = [];
         selectedClassStudentIds.forEach(studentId => {
-          const student = studentsData.find(s => s.id === studentId);
-          if (student) {
-            const studentClass = normalizeKey(student.class || student.classes || student.classe);
-            const studentBranch = normalizeKey(student.branch || student.branche || student.branchName || student.schoolBranch);
-            if (studentClass !== teacherClass || studentBranch !== teacherBranch) {
-              invalidStudents.push(student.name || 'Unknown');
-            } else {
-              validStudents.push(studentId);
-            }
+          const student = studentsData.find(s => String(s.id) === String(studentId));
+          if (!student || !targetClassName ||
+              !secretaryStudentMatchesClass(student, targetClassName, targetBranch) ||
+              (targetBranch && secretaryStudentBranch(student) !== targetBranch) ||
+              (teacherBranch && targetBranch && teacherBranch !== targetBranch) ||
+              !teacherCanTeachTargetClass) {
+            invalidStudents.push(student?.name || 'Élève introuvable');
+          } else {
+            validStudents.push(String(studentId));
           }
         });
 
@@ -4678,8 +5949,9 @@ console.log('📈 Total students loaded:', studentsData.length);
         const isVisibleBulletinEntry = (data) => {
           if (!data || typeof data !== 'object') return false;
           const status = (data.status || '').toString().trim().toLowerCase();
-          if (!status) return true; // Legacy bulletin records (notably primaire) often have no status field.
-          return status === 'published';
+          // The secretary must see drafts saved from Android as well as published bulletins.
+          // Only explicitly archived/deleted records are hidden from this operational list.
+          return !['archived', 'deleted', 'trash', 'rejected'].includes(status);
         };
 
         snapshot.forEach(doc => {
@@ -5110,26 +6382,87 @@ console.log('📈 Total students loaded:', studentsData.length);
         return false;
       }
 
+      function getPrimaryBulletinLevelForSecretary(bulletin, student) {
+        const explicitLevel = [
+          bulletin?.reportCardType,
+          bulletin?.bulletinType,
+          bulletin?.level,
+          bulletin?.levelName,
+          student?.reportCardType,
+          student?.bulletinType,
+          student?.level,
+          student?.levelName
+        ].map(v => String(v || '').trim().toLowerCase().replace(/[\s-]+/g, '_')).find(Boolean);
+
+        if (explicitLevel === 'upper' || explicitLevel === 'upper_level') return 'upper';
+        if (explicitLevel === 'lower' || explicitLevel === 'lower_level') return 'lower';
+
+        const teacherId = String(bulletin?.teacherId || student?.teacherId || '').trim();
+        if (teacherId && Array.isArray(teachersData)) {
+          const assignedTeacher = teachersData.find(t =>
+            String(t.uid || t.id || '') === teacherId ||
+            String(t.email || '') === teacherId
+          );
+          if (assignedTeacher) {
+            const teacherType = String(assignedTeacher.bulletinType || assignedTeacher.reportCardType || '')
+              .trim().toLowerCase().replace(/[\s-]+/g, '_');
+            if (teacherType === 'upper' || teacherType === 'upper_level') return 'upper';
+            if (teacherType === 'lower' || teacherType === 'lower_level') return 'lower';
+          }
+        }
+
+        const classValue = bulletin?.class || bulletin?.classe ||
+          student?.class || student?.classes || student?.classe || '';
+        const className = String(Array.isArray(classValue) ? classValue.join(',') : classValue).toUpperCase();
+        if (/(^|[^A-Z0-9])P[456](A|B|C)?([^A-Z0-9]|$)/.test(className)) return 'upper';
+        if (/(^|[^A-Z0-9])P[123](A|B|C)?([^A-Z0-9]|$)/.test(className)) return 'lower';
+
+        return 'lower';
+      }
+
       function buildPrimaryBulletinHtmlForSecretary(bulletin, student) {
+        const esc = (value) => String(value ?? '—').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
         const studentName = bulletin.studentName || bulletin.name || student?.name || student?.nom || 'Élève inconnu';
-        const branch = bulletin.branch || student?.branch || student?.schoolBranch || 'gisozi';
-        const className = bulletin.class || bulletin.classe || student?.class || student?.classes || student?.classe || '—';
+        const branch = bulletin.branch || student?.branch || student?.schoolBranch || '—';
+        const classRaw = bulletin.class || bulletin.classe || student?.class || student?.classes || student?.classe || '—';
+        const className = Array.isArray(classRaw) ? classRaw.join(', ') : classRaw;
+        const primaryLevel = getPrimaryBulletinLevelForSecretary(bulletin, student);
+        const isUpperLevel = primaryLevel === 'upper';
+        const lowerSubjectConfig = [
+          ['MATHEMATIQUES', 100, 100],
+          ['ENGLISH', 100, 100],
+          ['KINYARWANDA', 60, 60],
+          ['FRANÇAIS', 50, 50],
+          ['SCIENCE ET I.C.T', 80, 80],
+          ['ET. SOCI ET RELIG', 80, 80],
+          ['ART ET CULTURE', 20, 20],
+          ['EDUCATION PHYS', 10, 10]
+        ];
+        const upperSubjectConfig = [
+          ['MATHEMATICS', 200, 100],
+          ['KINYARWANDA', 200, 100],
+          ['ENGLISH', 200, 100],
+          ['FRENCH', 200, 100],
+          ['S.T.E', 200, 100],
+          ['S.R.E', 200, 100],
+          ['ART', 60, 30],
+          ['P.E.D', 40, 20]
+        ];
+        const subjectConfig = isUpperLevel ? upperSubjectConfig : lowerSubjectConfig;
         const teacher = bulletin.teacherName || bulletin.teacher || '—';
-        const conduite = bulletin.conduite || '—';
-        const bulletinDate = bulletin.bulletinDate || bulletin.date || bulletin.publishedAt || '';
-        const moyenne = bulletin.average || bulletin.annualPct || bulletin.percentage || calculateGeneralAverageSecretary(bulletin);
-        const place = bulletin.place || (bulletin.placeNum ? `${bulletin.placeNum}` : '—');
+        const schoolYear = (bulletin.annee || bulletin.schoolYear || '2026-2027').toString().replace('-', '–');
         const rows = Array.isArray(bulletin.scores) ? bulletin.scores : [];
         const bulletinTrimester = normalizeTrimesterForBulletin(bulletin.trimester || bulletin.trimestre || '');
         const isAnnualBulletin = bulletinTrimester === 'BN';
+        const teacherVisible = bulletinTrimester === '3' || isAnnualBulletin;
+        const teacherDisplay = teacherVisible ? teacher : '—';
         const studentId = (bulletin.studentId || bulletin.studentUid || student?.id || student?._id || '').toString().trim();
         const fallback3rdComment = (() => {
           if (!isAnnualBulletin || !studentId || !currentBulletinsCache) return '';
-          for (const cachedBulletin of Object.values(currentBulletinsCache)) {
-            const cachedStudentId = (cachedBulletin.studentId || cachedBulletin.studentUid || '').toString().trim();
-            if (!cachedStudentId || cachedStudentId !== studentId) continue;
-            if (normalizeTrimesterForBulletin(cachedBulletin.trimester || cachedBulletin.trimestre || '') === '3') {
-              return cachedBulletin.appreciation || cachedBulletin.commentaire || cachedBulletin.comment || '';
+          for (const cached of Object.values(currentBulletinsCache)) {
+            const cachedId = (cached.studentId || cached.studentUid || '').toString().trim();
+            if (cachedId === studentId && normalizeTrimesterForBulletin(cached.trimester || cached.trimestre || '') === '3') {
+              return cached.appreciation || cached.commentaire || cached.comment || '';
             }
           }
           return '';
@@ -5137,68 +6470,166 @@ console.log('📈 Total students loaded:', studentsData.length);
         const comment = isAnnualBulletin
           ? (fallback3rdComment || bulletin.appreciation || bulletin.commentaire || bulletin.comment || '—')
           : (bulletin.appreciation || bulletin.commentaire || bulletin.comment || '—');
-
-        const scoreRows = rows.map((r) => {
-          const subject = r.subject || 'Matière';
-          const annualMax = r.annualMax || '';
-          const annualTotal = r.annualTotal || '';
-          const annualPct = r.annualPct || '';
-          return `<tr>
-            <td>${subject}</td>
-            <td>${annualMax}</td>
-            <td>${annualTotal}</td>
-            <td>${annualPct ? `${annualPct}%` : ''}</td>
+        const fmt = value => value === null || value === undefined || value === '' ? '—' : esc(value);
+        const subjectAliases = isUpperLevel ? {
+          'mathematiques': 'MATHEMATICS',
+          'mathematics': 'MATHEMATICS',
+          'math': 'MATHEMATICS',
+          'kinyarwanda': 'KINYARWANDA',
+          'anglais': 'ENGLISH',
+          'english': 'ENGLISH',
+          'francais': 'FRENCH',
+          'french': 'FRENCH',
+          'science et i.c.t': 'S.T.E',
+          'science': 'S.T.E',
+          's.t.e': 'S.T.E',
+          'et. soci et relig': 'S.R.E',
+          'religion': 'S.R.E',
+          's.r.e': 'S.R.E',
+          'art et culture': 'ART',
+          'art': 'ART',
+          'education phys': 'P.E.D',
+          'education physique': 'P.E.D',
+          'p.e.d': 'P.E.D',
+          'eps': 'P.E.D',
+          'physique': 'P.E.D'
+        } : {
+          'mathematiques': 'MATHEMATIQUES',
+          'mathematics': 'MATHEMATIQUES',
+          'math': 'MATHEMATIQUES',
+          'kinyarwanda': 'KINYARWANDA',
+          'anglais': 'ENGLISH',
+          'english': 'ENGLISH',
+          'francais': 'FRANÇAIS',
+          'french': 'FRANÇAIS',
+          'science et i.c.t': 'SCIENCE ET I.C.T',
+          'science': 'SCIENCE ET I.C.T',
+          's.t.e': 'SCIENCE ET I.C.T',
+          'et. soci et relig': 'ET. SOCI ET RELIG',
+          'religion': 'ET. SOCI ET RELIG',
+          's.r.e': 'ET. SOCI ET RELIG',
+          'art et culture': 'ART ET CULTURE',
+          'art': 'ART ET CULTURE',
+          'education phys': 'EDUCATION PHYS',
+          'education physique': 'EDUCATION PHYS',
+          'p.e.d': 'EDUCATION PHYS',
+          'eps': 'EDUCATION PHYS',
+          'physique': 'EDUCATION PHYS'
+        };
+        const normalizeSubjectKey = value => String(value || '')
+          .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase().replace(/\s+/g, ' ').trim();
+        const getSubjectConfig = subjectName => {
+          const normalized = normalizeSubjectKey(subjectName);
+          const canonical = subjectAliases[normalized] || String(subjectName || 'Matière').toUpperCase();
+          const found = subjectConfig.find(item => item[0] === canonical);
+          return {
+            name: found ? found[0] : canonical,
+            testMax: found ? found[1] : null,
+            exMax: found ? found[2] : null
+          };
+        };
+        const scoreCell = (period, key, max) => {
+          const periodData = period && typeof period === 'object' ? period : {};
+          const value = periodData[key];
+          if (value === null || value === undefined || value === '') return '—';
+          return esc(value) + (max !== undefined && max !== '' ? `<small class="pri-max"> / ${esc(max)}</small>` : '');
+        };
+        const scoreRows = rows.map(row => {
+          const subject = getSubjectConfig(row.subject || row.name || 'Matière');
+          const testMax = subject.testMax ?? row.maxTest;
+          const exMax = subject.exMax ?? row.maxEx;
+          return `
+          <tr>
+            <td class="pri-subject">${esc(subject.name)}</td>
+            <td>${scoreCell(row.t1, 'test', testMax)}</td><td>${scoreCell(row.t1, 'ex', exMax)}</td>
+            <td>${scoreCell(row.t2, 'test', testMax)}</td><td>${scoreCell(row.t2, 'ex', exMax)}</td>
+            <td>${scoreCell(row.t3, 'test', testMax)}</td><td>${scoreCell(row.t3, 'ex', exMax)}</td>
           </tr>`;
         }).join('');
-
-        const dateFr = bulletinDate ? new Date(bulletinDate).toLocaleDateString('fr-FR') : '—';
+        const average = bulletin.average ?? bulletin.annualPct ?? bulletin.percentage ?? calculateGeneralAverageSecretary(bulletin);
+        const averageText = average === null || average === undefined || average === '' ? '—' : (String(average).includes('%') ? average : `${average}%`);
 
         return `
           <style>
-            .pri-bul{max-width:900px;margin:0 auto;background:#fff;border:2px solid #1e3a5f;border-radius:10px;padding:16px;font-family:Arial,sans-serif;color:#1a1a1a}
-            .pri-hd{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #1e3a5f;padding-bottom:8px;margin-bottom:10px}
-            .pri-title{font-size:22px;font-weight:800;color:#1e3a5f}
-            .pri-sub{font-size:12px;color:#555}
-            .pri-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
-            .pri-box{border:1px solid #c8a84b;padding:8px;border-radius:6px;font-size:13px}
-            .pri-box b{color:#1e3a5f}
-            .pri-tbl{width:100%;border-collapse:collapse;font-size:12px}
-            .pri-tbl th,.pri-tbl td{border:1px solid #ddd;padding:6px;text-align:center}
-            .pri-tbl th{background:#1e3a5f;color:#fff}
-            .pri-tbl td:first-child{text-align:left}
+            .pri-bul{position:relative;isolation:isolate;box-sizing:border-box;width:100%;max-width:820px;min-height:1080px;margin:0 auto;padding:22px 25px 18px;background:#fff;border:1px solid #d9dfeb;border-radius:14px;overflow:hidden;font-family:Arial,sans-serif;color:#172b4d}
+            .pri-bul *{box-sizing:border-box}.pri-watermark{position:absolute;z-index:-1;inset:0;opacity:.045;background:url('asset/img/logo_eden.png') center 48%/310px auto no-repeat}
+            .pri-hd{display:flex;align-items:center;justify-content:space-between;border-bottom:3px solid #123f83;padding-bottom:12px;margin-bottom:13px}
+            .pri-brand{display:flex;align-items:center;gap:12px}.pri-logo{width:66px;height:66px;border:2px solid #d6b94e;border-radius:50%;padding:4px;object-fit:contain}
+            .pri-title{font-size:25px;line-height:1.1;font-weight:900;color:#123f83;letter-spacing:.4px}.pri-tag{font-size:13px;color:#b28b1e;font-style:italic;margin-top:5px}
+            .pri-doc{font-size:16px;font-weight:800;color:#123f83;text-align:right}.pri-year{font-size:14px;color:#344767;margin-top:5px}
+            .pri-info{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;margin:12px 0 16px}
+            .pri-info div{border:1px solid #d7deea;border-radius:6px;padding:8px 10px;font-size:14px;min-height:36px;line-height:1.35}.pri-info b{color:#123f83;margin-right:5px}
+            .pri-table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:13px;line-height:1.3}
+            .pri-table th,.pri-table td{border:1px solid #cbd4e2;padding:9px 5px;text-align:center;vertical-align:middle}
+            .pri-table thead th{background:#123f83;color:#fff;font-weight:800}
+            .pri-table thead tr:first-child th{background:#0e3470;font-size:12px}
+            .pri-table .pri-subject{text-align:left;font-weight:700;width:27%;padding-left:8px}
+            .pri-table tbody tr:nth-child(even){background:#f4f7fc}.pri-max{color:#78859a;font-size:10px}
+            .pri-average{display:flex;justify-content:space-between;align-items:center;margin-top:10px;padding:10px 12px;background:#fff8dc;border:1px solid #dfc45e;border-radius:7px;font-size:15px;font-weight:800}
+            .pri-comment-title{margin-top:15px;padding:9px 12px;background:#123f83;color:#fff;font-weight:800;font-size:14px;border-radius:7px 7px 0 0}
+            .pri-comment{min-height:66px;padding:12px;border:1px solid #d4dce8;border-top:0;border-radius:0 0 7px 7px;color:#26364f;font-size:14px;line-height:1.55;white-space:pre-wrap}
+            .pri-signs{display:grid;grid-template-columns:1fr 1fr 1fr;margin-top:18px;border:1px solid #cbd4e2;border-radius:9px;overflow:hidden}
+            .pri-sign{min-height:74px;padding:10px 6px;text-align:center;font-size:12px;font-weight:700;color:#123f83;border-right:1px solid #cbd4e2}
+            .pri-sign:last-child{border-right:0}.pri-sign-line{margin-top:26px;color:#66748a;font-weight:400}
+            .pri-legal{margin-top:12px;padding:10px 12px;background:linear-gradient(110deg,#123f83,#1261b5);border-radius:8px;color:#fff;text-align:center;font-size:11px;font-weight:700;line-height:1.6}
+            .pri-legal p{margin:0}
+            @media print{.pri-bul{border:0;border-radius:0;min-height:0;max-width:none;padding:8mm 7mm}.pri-table{font-size:11px}.pri-table th,.pri-table td{padding:7px 3px}.pri-max{font-size:9px}.pri-bul{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
           </style>
           <div class="pri-bul">
-            <div class="pri-hd">
-              <div>
-                <div class="pri-title">Bulletin Primaire</div>
-                <div class="pri-sub">Design base sur bulletin_primaire.html</div>
-              </div>
-              <div class="pri-sub">Date: ${dateFr}</div>
-            </div>
-            <div class="pri-grid">
-              <div class="pri-box"><b>Élève:</b> ${studentName}</div>
-              <div class="pri-box"><b>Classe:</b> ${className}</div>
-              <div class="pri-box"><b>Branche:</b> ${branch}</div>
-              <div class="pri-box"><b>Enseignant:</b> ${teacher}</div>
-              <div class="pri-box"><b>Moyenne:</b> ${moyenne}</div>
-              <div class="pri-box"><b>Place:</b> ${place}</div>
-              <div class="pri-box"><b>Conduite:</b> ${conduite}</div>
-              <div class="pri-box"><b>Trimestre:</b> ${formatTrimesterLabelForDisplay(bulletin.trimester || bulletin.trimestre)}</div>
-            </div>
-            <table class="pri-tbl">
+            <div class="pri-watermark"></div>
+            <header class="pri-hd">
+              <div class="pri-brand"><img class="pri-logo" src="asset/img/logo_eden.png" alt="Logo Eden Family School"><div><div class="pri-title">EDEN FAMILY SCHOOL</div><div class="pri-tag">Learning by doing</div></div></div>
+              <div><div class="pri-doc">BULLETIN ACADÉMIQUE</div><div class="pri-year">${isUpperLevel ? 'UPPER LEVEL' : 'LOWER LEVEL'} • ${esc(schoolYear)}</div></div>
+            </header>
+            <section class="pri-info">
+              <div><b>NOM :</b>${esc(studentName)}</div><div><b>CLASSE :</b>${esc(className)}</div>
+              <div><b>ENSEIGNANT(E) :</b>${esc(teacherDisplay)}</div><div><b>BRANCHE :</b>${esc(branch)}</div>
+            </section>
+            <table class="pri-table">
               <thead>
-                <tr><th>Matière</th><th>Max</th><th>Total</th><th>%</th></tr>
+                <tr><th rowspan="2" class="pri-subject">MATIÈRES</th><th colspan="2">1er TRIMESTRE</th><th colspan="2">2e TRIMESTRE</th><th colspan="2">3e TRIMESTRE</th></tr>
+                <tr><th>TRAVAUX</th><th>EXAMEN</th><th>TRAVAUX</th><th>EXAMEN</th><th>TRAVAUX</th><th>EXAMEN</th></tr>
               </thead>
-              <tbody>${scoreRows || '<tr><td colspan="4">Aucune note détaillée</td></tr>'}</tbody>
+              <tbody>${scoreRows || '<tr><td colspan="7">Aucune note académique enregistrée</td></tr>'}</tbody>
             </table>
-            <div style="margin-top:16px;padding:12px;border:1px solid #c8a84b;border-radius:8px;background:#fbfbfb;font-size:13px;line-height:1.5;">
-              <div style="font-weight:700;margin-bottom:8px;color:#1e3a5f;">Commentaire</div>
-              <div>${comment}</div>
-            </div>
+            ${isAnnualBulletin ? `<div class="pri-average"><span>MOYENNE GÉNÉRALE</span><span>${esc(averageText)}</span></div>` : ''}
+            <div class="pri-comment-title">COMMENTAIRE DE L'ENSEIGNANT</div>
+            <div class="pri-comment">${esc(comment)}</div>
+            <section class="pri-signs">
+              <div class="pri-sign">Signature de l'enseignant<div class="pri-sign-line">……………………………</div></div>
+              <div class="pri-sign">Sceau de l'école</div>
+              <div class="pri-sign">Direction<br>Nom et signature<div class="pri-sign-line">……………………………</div></div>
+            </section>
+            <footer class="pri-legal"><p>Note importante : le bulletin est sans valeur s'il est raturé ou surchargé.</p><p>Interdiction formelle de reproduire ce bulletin sous peine des sanctions prévues par la loi.</p></footer>
           </div>
         `;
       }
       
+      // Applique au document imprimé exactement les mêmes positions inline que dans l'aperçu.
+      function applyConductPreviewLayout(root) {
+        const page = root.matches?.('#bulCond') ? root : root.querySelector?.('#bulCond');
+        if (!page) return;
+        page.style.setProperty('position', 'relative', 'important');
+        page.style.setProperty('padding', '0', 'important');
+        const info = page.querySelector(':scope > .bul-info-grid');
+        if (info) Object.entries({
+          position:'absolute', top:'94mm', left:'30mm', right:'30mm', width:'150mm',
+          height:'9mm', display:'grid', gridTemplateColumns:'minmax(0, 1fr) minmax(0, 1fr)',
+          gap:'1mm', margin:'0', zIndex:'10'
+        }).forEach(([k,v]) => info.style.setProperty(k.replace(/[A-Z]/g,m=>'-'+m.toLowerCase()),v,'important'));
+        const box = page.querySelector(':scope > .bul-cond-container');
+        if (box) Object.entries({position:'absolute',top:'105mm',left:'30mm',right:'30mm',width:'150mm',margin:'0',padding:'0',zIndex:'10'})
+          .forEach(([k,v]) => box.style.setProperty(k.replace(/[A-Z]/g,m=>'-'+m.toLowerCase()),v,'important'));
+        const table = page.querySelector('#bulCondTable');
+        if (table) {
+          table.style.setProperty('width','100%','important');
+          table.style.setProperty('table-layout','fixed','important');
+          table.querySelectorAll('th:first-child,td:first-child').forEach(c=>c.style.setProperty('width','70%','important'));
+          table.querySelectorAll('th:last-child,td:last-child').forEach(c=>c.style.setProperty('width','30%','important'));
+        }
+      }
+
       // Preview bulletin from cache
       async function previewBulletinFromCache(cacheKey) {
         try {
@@ -5223,7 +6654,42 @@ console.log('📈 Total students loaded:', studentsData.length);
           const printArea = document.getElementById('printArea');
           if (!printArea) throw new Error('Zone bulletin introuvable (#printArea).');
           previewContent.innerHTML = printArea.innerHTML;
-          
+
+          // Forcer le placement dans le DOM de l'aperçu : les règles CSS seules
+          // étaient écrasées par les styles du bulletin déjà chargés.
+          const conduitePage = previewContent.querySelector('#bulCond');
+          if (conduitePage) {
+            conduitePage.style.setProperty('position', 'relative', 'important');
+            conduitePage.style.setProperty('padding', '0', 'important');
+            const infoConduite = conduitePage.querySelector(':scope > .bul-info-grid');
+            if (infoConduite) {
+              Object.entries({
+                position: 'absolute', top: '94mm', left: '30mm', right: '30mm',
+                width: '150mm', height: '9mm', display: 'grid',
+                gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '1mm',
+                margin: '0', zIndex: '10'
+              }).forEach(([key, value]) => infoConduite.style.setProperty(
+                key.replace(/[A-Z]/g, m => '-' + m.toLowerCase()), value, 'important'
+              ));
+            }
+            const tableauConduite = conduitePage.querySelector(':scope > .bul-cond-container');
+            if (tableauConduite) {
+              Object.entries({
+                position: 'absolute', top: '105mm', left: '30mm', right: '30mm',
+                width: '150mm', margin: '0', padding: '0', zIndex: '10'
+              }).forEach(([key, value]) => tableauConduite.style.setProperty(
+                key.replace(/[A-Z]/g, m => '-' + m.toLowerCase()), value, 'important'
+              ));
+            }
+            const table = conduitePage.querySelector('#bulCondTable');
+            if (table) {
+              table.style.setProperty('width', '100%', 'important');
+              table.style.setProperty('table-layout', 'fixed', 'important');
+              table.querySelectorAll('th:first-child, td:first-child').forEach(cell => cell.style.setProperty('width', '70%', 'important'));
+              table.querySelectorAll('th:last-child, td:last-child').forEach(cell => cell.style.setProperty('width', '30%', 'important'));
+            }
+          }
+
           // Show preview
           document.getElementById('previewArea').style.display = 'block';
           
@@ -5251,7 +6717,10 @@ console.log('📈 Total students loaded:', studentsData.length);
           await loadBulletinData(bulletin, student);
           const printArea = document.getElementById('printArea');
           if (!printArea) throw new Error('Zone bulletin introuvable (#printArea).');
-          const bodyHtml = printArea.innerHTML;
+          const printCopy = document.createElement('div');
+          printCopy.innerHTML = printArea.innerHTML;
+          applyConductPreviewLayout(printCopy);
+          const bodyHtml = printCopy.innerHTML;
 
           // Récupérer TOUS les styles de la page courante
           const styles = Array.from(document.querySelectorAll('style, link[rel="stylesheet"]'))
@@ -5286,9 +6755,27 @@ console.log('📈 Total students loaded:', studentsData.length);
     #printArea { display: block !important; }
     *, *::before, *::after { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
     @media print {
-      @page { size: A4; margin: 5mm; }
+      @page { size: A4 portrait; margin: 0 !important; }
     }
   </style>
+<style id="student-search-visibility-fix">
+  .student-filter-toolbar {
+    display:flex !important; flex-wrap:wrap !important; align-items:center !important; gap:10px !important;
+    width:100%; min-width:0;
+  }
+  .student-filter-toolbar .student-search-box {
+    flex:1 1 300px !important; width:auto !important; min-width:260px !important;
+    max-width:none !important; margin:0 !important;
+  }
+  .student-filter-toolbar .student-search-box input {
+    display:block !important; width:100% !important; min-width:0 !important; box-sizing:border-box !important;
+  }
+  .student-filter-toolbar > select { flex:1 1 175px; min-width:160px; max-width:260px; }
+  @media (max-width:600px) {
+    .student-filter-toolbar .student-search-box { flex-basis:100% !important; min-width:100% !important; }
+    .student-filter-toolbar > select { flex:1 1 100%; max-width:none; }
+  }
+</style>
 </head>
 <body>
   <div id="printArea" style="display:block;">
@@ -5309,6 +6796,29 @@ console.log('📈 Total students loaded:', studentsData.length);
         }
       }
       
+      // Load the PDF renderer on demand if the initial CDN request was blocked or delayed.
+      async function ensureBulletinPdfLibrary() {
+        if (typeof window.html2pdf === 'function') return window.html2pdf;
+        const sources = [
+          'https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js',
+          'https://cdn.jsdelivr.net/npm/html2pdf.js@0.10.1/dist/html2pdf.bundle.min.js'
+        ];
+        for (const src of sources) {
+          try {
+            await new Promise((resolve, reject) => {
+              const script = document.createElement('script');
+              script.src = src;
+              script.async = true;
+              script.onload = resolve;
+              script.onerror = () => { script.remove(); reject(new Error('Chargement PDF impossible depuis ' + src)); };
+              document.head.appendChild(script);
+            });
+            if (typeof window.html2pdf === 'function') return window.html2pdf;
+          } catch (error) { console.warn('PDF renderer unavailable:', src, error); }
+        }
+        throw new Error('Le moteur PDF ne peut pas être chargé. Vérifiez la connexion Internet puis réessayez.');
+      }
+
       // Download bulletin PDF from cache — use the SAME rendered bulletin as printing.
       async function downloadBulletinPDFFromCache(cacheKey) {
         let pdfRoot = null;
@@ -5318,8 +6828,9 @@ console.log('📈 Total students loaded:', studentsData.length);
           const bulletin = currentBulletinsCache[cacheKey];
           if (!bulletin) { showNotification('Bulletin non trouvé', 'error'); return; }
           const sid = (bulletin.studentId || bulletin.studentUid || '').toString().trim();
-          const student = sid ? studentsData.find(s => s.id === sid) : null;
-          if (!student) { showNotification('Élève non trouvé pour ce bulletin', 'warning'); return; }
+          const student = sid ? studentsData.find(s => String(s.id || s._id || s.studentId || '') === sid) : null;
+          if (!student) { showNotification('Élève non trouvé pour ce bulletin (ID : ' + (sid || 'manquant') + ')', 'warning'); return; }
+          const html2pdfFactory = await ensureBulletinPdfLibrary();
           // Always render through the exact same engine used by PRINT.
           await loadBulletinData(bulletin, student);
           const sourcePrintArea = document.getElementById('printArea');
@@ -5331,6 +6842,29 @@ console.log('📈 Total students loaded:', studentsData.length);
           pdfRoot.innerHTML = sourcePrintArea.innerHTML;
           document.body.appendChild(pdfRoot);
           temporaryRoot = true;
+
+          // Le PDF reprend les mêmes réglages de placement que l'aperçu.
+          applyConductPreviewLayout(pdfRoot);
+          pdfRoot.querySelectorAll('.bul-page').forEach(page => {
+            page.style.setProperty('display', 'flex', 'important');
+            page.style.setProperty('visibility', 'visible', 'important');
+            page.style.setProperty('opacity', '1', 'important');
+            page.style.setProperty('box-sizing', 'border-box', 'important');
+            page.style.setProperty('width', '210mm', 'important');
+            page.style.setProperty('height', '297mm', 'important');
+            page.style.setProperty('min-height', '297mm', 'important');
+            page.style.setProperty('max-height', '297mm', 'important');
+            page.style.setProperty('background-color', '#ffffff', 'important');
+          });
+          // Résoudre les fonds d'image en URL absolue pour html2canvas.
+          const academicPage = pdfRoot.querySelector('#bulAcad');
+          if (academicPage) academicPage.style.setProperty(
+            'background-image', `url("${new URL('asset/img/13.png', document.baseURI).href}")`, 'important'
+          );
+          const conductPage = pdfRoot.querySelector('#bulCond');
+          if (conductPage) conductPage.style.setProperty(
+            'background-image', `url("${new URL('asset/img/12.png', document.baseURI).href}")`, 'important'
+          );
 
 
           previous = {
@@ -5359,10 +6893,24 @@ console.log('📈 Total students loaded:', studentsData.length);
           pdfRoot.style.margin = '0';
           pdfRoot.style.overflow = 'visible';
 
-          // Let fonts/images/layout finish before capturing.
+          // Attendre explicitement les deux fonds A4 et les images du bulletin.
           if (document.fonts?.ready) await document.fonts.ready;
+          const imageUrls = [
+            new URL('asset/img/13.png', document.baseURI).href,
+            new URL('asset/img/12.png', document.baseURI).href
+          ];
+          await Promise.all(imageUrls.map(src => new Promise(resolve => {
+            const image = new Image();
+            image.onload = resolve;
+            image.onerror = resolve;
+            image.src = src;
+          })));
+          await Promise.all(Array.from(pdfRoot.querySelectorAll('img')).map(img => {
+            if (img.complete) return Promise.resolve();
+            return new Promise(resolve => { img.onload = resolve; img.onerror = resolve; });
+          }));
           await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-          await new Promise(resolve => setTimeout(resolve, 150));
+          await new Promise(resolve => setTimeout(resolve, 250));
 
           showNotification('Génération du PDF fidèle au bulletin imprimé...', 'info');
           const safeName = (bulletin.studentName || student.name || 'eleve').toString().replace(/[^a-z0-9À-ÿ_-]/gi, '_');
@@ -5396,7 +6944,7 @@ console.log('📈 Total students loaded:', studentsData.length);
             jsPDF: { unit: 'mm', format: 'a4', orientation: 'portrait', compress: true },
             pagebreak: { mode: ['css', 'legacy'] }
           };
-          await html2pdf().set(options).from(pdfRoot).save();
+          await html2pdfFactory().set(options).from(pdfRoot).save();
           showNotification("PDF téléchargé avec le même rendu que l’impression.", 'success');
         } catch (error) {
           console.error('Erreur PDF:', error);
@@ -6095,8 +7643,10 @@ console.log('📈 Total students loaded:', studentsData.length);
 
             // Clone node to avoid carrying live DOM side-effects/duplicate runtime state
             const sectionClone = section.cloneNode(true);
-            sectionClone.id = `${sectionId}_${i + 1}`;
-            sectionClone.querySelectorAll('[id]').forEach((el) => el.removeAttribute('id'));
+            // Conserver les identifiants pour que les mêmes règles CSS que l’aperçu s’appliquent à l’impression.
+            // Chaque bulletin est isolé dans sa propre page d’impression.
+            sectionClone.id = sectionId;
+            applyConductPreviewLayout(sectionClone);
 
             pagesHtmlParts.push(`<div class="bulk-print-item">${sectionClone.outerHTML}</div>`);
           }
@@ -6137,7 +7687,7 @@ console.log('📈 Total students loaded:', studentsData.length);
     #printArea, #printArea * { visibility: visible; }
     *, *::before, *::after { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
     @media print {
-      @page { size: A4; margin: 5mm; }
+      @page { size: A4 portrait; margin: 0 !important; }
     }
   /* SECRETARY UI ? Eden unified visual language, inspired by index.html */
 :root{--eden-navy:#10244d;--eden-blue:#1c3c74;--eden-gold:#c9a227;--eden-green:#2e7d46;--eden-cream:#f7f5ef;--eden-text:#1c2333;--eden-line:#e3ddc9;--eden-shadow:0 12px 32px rgba(16,36,77,.10)}
@@ -6145,6 +7695,24 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
 .navbar{background:rgba(255,255,255,.94)!important;border-color:rgba(227,221,201,.75)!important;box-shadow:0 8px 28px rgba(16,36,77,.08)!important}.navbar-brand{background:linear-gradient(135deg,var(--eden-navy),var(--eden-blue))!important;-webkit-background-clip:text!important;background-clip:text!important}.main-container{background:rgba(255,255,255,.96)!important;border-color:rgba(227,221,201,.75)!important;box-shadow:var(--eden-shadow)!important}.sidebar{background:linear-gradient(160deg,var(--eden-navy),var(--eden-blue))!important;box-shadow:0 16px 34px rgba(16,36,77,.18)!important}.sidebar .list-group-item{border-color:rgba(255,255,255,.11)!important;background:rgba(255,255,255,.065)!important}.sidebar .list-group-item:hover{background:rgba(255,255,255,.13)!important}.sidebar .list-group-item.active{color:var(--eden-navy)!important;background:#fff!important;box-shadow:0 8px 22px rgba(16,36,77,.18)!important}
 .card{border-color:rgba(227,221,201,.82)!important;box-shadow:0 8px 26px rgba(16,36,77,.075)!important}.card-header{background:linear-gradient(135deg,var(--eden-navy),var(--eden-blue))!important;color:#fff!important}.card-header h5,.card-header h6{color:#fff!important}.section-head{background:linear-gradient(135deg,rgba(16,36,77,.055),rgba(201,162,39,.10))!important;border-color:rgba(201,162,39,.24)!important}.btn-primary{background:linear-gradient(135deg,var(--eden-navy),var(--eden-blue))!important;border-color:var(--eden-navy)!important;box-shadow:0 7px 18px rgba(16,36,77,.20)!important}.btn-secondary{background:#fff!important;color:var(--eden-blue)!important;border:1px solid var(--eden-line)!important}.btn-outline-primary{color:var(--eden-blue)!important;border-color:var(--eden-blue)!important}.btn-outline-primary:hover{background:var(--eden-blue)!important;color:#fff!important}.form-control,.form-select{border-color:#d8d9df!important}.form-control:focus,.form-select:focus{border-color:var(--eden-gold)!important;box-shadow:0 0 0 3px rgba(201,162,39,.13)!important}.table{border-color:rgba(227,221,201,.9)!important}.table thead{background:linear-gradient(135deg,var(--eden-navy),var(--eden-blue))!important;color:#fff!important}.table tbody tr{transition:transform .2s ease,background .2s ease,box-shadow .2s ease}.table tbody tr:hover{background:rgba(16,36,77,.035)!important;transform:translateY(-1px)}.badge.bg-success,.text-bg-success{background:var(--eden-green)!important}.badge.bg-warning,.text-bg-warning{background:var(--eden-gold)!important;color:#fff!important}.badge.bg-primary,.text-bg-primary{background:var(--eden-blue)!important}
 .enrolled-status-legend{display:flex;align-items:center;gap:18px;flex-wrap:wrap;padding:10px 13px;border:1px solid var(--eden-line);border-radius:11px;background:linear-gradient(90deg,#fff,rgba(247,245,239,.8));font-size:.82rem;color:#596579}.enrolled-status-legend span{display:inline-flex;align-items:center;gap:7px}.enrolled-status-legend .ms-auto{margin-left:auto!important}.enrolled-dot{font-size:.48rem}.enrolled-dot.pending{color:var(--eden-gold)}.enrolled-dot.approved{color:var(--eden-green)}.enrolled-row{position:relative;overflow:hidden;border-left:4px solid transparent!important;animation:edenRowIn .38s ease both}.enrolled-row.approved{background:linear-gradient(90deg,rgba(46,125,70,.075),rgba(255,255,255,.96))!important;border-left-color:var(--eden-green)!important}.enrolled-row.approved:hover{box-shadow:0 8px 22px rgba(46,125,70,.13)!important}.enrolled-profile{display:flex;align-items:center;gap:10px}.enrolled-profile-icon{width:34px;height:34px;border-radius:10px;display:inline-flex;align-items:center;justify-content:center;background:rgba(16,36,77,.08);color:var(--eden-blue)}.enrolled-row.approved .enrolled-profile-icon{background:rgba(46,125,70,.13);color:var(--eden-green)}.enrolled-approved-label{font-size:.72rem;font-weight:700;color:var(--eden-green);display:inline-flex;align-items:center;gap:4px;margin-left:4px}.enrolled-action-group{display:flex;gap:5px;flex-wrap:wrap}.enrolled-doc-btn{border-radius:8px!important}@keyframes edenRowIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}@media(prefers-reduced-motion:reduce){.enrolled-row{animation:none!important}.table tbody tr{transition:none!important}}
+</style>
+<style id="student-search-visibility-fix">
+  .student-filter-toolbar {
+    display:flex !important; flex-wrap:wrap !important; align-items:center !important; gap:10px !important;
+    width:100%; min-width:0;
+  }
+  .student-filter-toolbar .student-search-box {
+    flex:1 1 300px !important; width:auto !important; min-width:260px !important;
+    max-width:none !important; margin:0 !important;
+  }
+  .student-filter-toolbar .student-search-box input {
+    display:block !important; width:100% !important; min-width:0 !important; box-sizing:border-box !important;
+  }
+  .student-filter-toolbar > select { flex:1 1 175px; min-width:160px; max-width:260px; }
+  @media (max-width:600px) {
+    .student-filter-toolbar .student-search-box { flex-basis:100% !important; min-width:100% !important; }
+    .student-filter-toolbar > select { flex:1 1 100%; max-width:none; }
+  }
 </style>
 </head>
 <body>
@@ -6218,9 +7786,14 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           return;
         }
 
-        // Secretary can preview even non-published bulletins
-        // (remove the published check to allow secretary full access)
+        // Primary bulletins use the structured `scores[]` schema, not the nursery `skills{}` schema.
+        // Render them with the dedicated primary template so preview, print and PDF show the real marks.
+        if (typeof isPrimaryBulletinForSecretary === 'function' && isPrimaryBulletinForSecretary(bulletin, student)) {
+          printAreaRoot.innerHTML = buildPrimaryBulletinHtmlForSecretary(bulletin, student);
+          return;
+        }
 
+        // Secretary can preview saved drafts and published bulletins.
         const elements = {
           bulNom: document.getElementById('bulNom'),
           bulDegre: document.getElementById('bulDegre'),
@@ -6302,6 +7875,10 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         // ── Load all trimestres for this student from Firebase ──
         const skills = bulletin.skills || bulletin.notes || {};
         const currentTrimester = normalizeTrimesterForBulletin(bulletin.trimester || bulletin.trimestre || '1') || '1';
+
+        // La moyenne générale est réservée au bulletin annuel (BN), jamais aux bulletins trimestriels.
+        const academicPage = document.getElementById('bulAcad');
+        if (academicPage) academicPage.classList.toggle('annual-bulletin', currentTrimester === 'BN');
 
         // Try to load all 3 trimestres from Firebase
         const allTrimBulletins = { [currentTrimester]: bulletin };
@@ -7086,139 +8663,273 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
       });
 
       // Fonctions de filtre
+      function getSecretaryStudentListBranchFilter() {
+        const lockedBranch = typeof getSecretaryLockedBranch === 'function'
+          ? getSecretaryLockedBranch()
+          : secretaryNormalizeBranch(accountBranchConfig || '');
+        if (lockedBranch) return secretaryNormalizeBranch(lockedBranch);
+
+        const branchSelect = document.getElementById('branchFilter');
+        if (branchSelect) return secretaryNormalizeBranch(branchSelect.value || '');
+        return secretaryNormalizeBranch(selectedBranchConfig || '');
+      }
+
+      function getSecretaryStudentListSectionFilter() {
+        const lockedSection = typeof getSecretaryLockedStudentSection === 'function'
+          ? getSecretaryLockedStudentSection()
+          : '';
+        if (lockedSection) return lockedSection;
+        const select = document.getElementById('studentSectionFilter');
+        return secretaryNormalizeStudentSection(select?.value || '');
+      }
+
+      function normalizeSecretaryStudentSearchValue(value) {
+        return String(value ?? '')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .replace(/[_-]+/g, ' ')
+          .replace(/[^a-z0-9]+/g, ' ')
+          .trim();
+      }
+
+      function secretaryStudentMatchesSearch(student, searchTerm) {
+        const query = normalizeSecretaryStudentSearchValue(searchTerm);
+        if (!query) return true;
+
+        const values = [];
+        const addValues = value => {
+          if (value === null || value === undefined) return;
+          if (Array.isArray(value)) {
+            value.forEach(addValues);
+          } else if (typeof value === 'object') {
+            Object.values(value).forEach(addValues);
+          } else {
+            values.push(String(value));
+          }
+        };
+        addValues(student);
+
+        const branch = secretaryStudentBranch(student);
+        if (branch) values.push(branch, formatBranchLabel(branch));
+        const section = secretarySectionForStudent(student);
+        if (section) values.push(section);
+        secretaryStudentClassReferences(student).forEach(reference => {
+          values.push(reference.value);
+          reference.records.forEach(record => {
+            values.push(record.name, record.className, record.class, record.classe, record.level, record.section);
+          });
+        });
+
+        const searchableText = normalizeSecretaryStudentSearchValue(values.filter(Boolean).join(' '));
+        return query.split(/\s+/).every(token => searchableText.includes(token));
+      }
+
       function filterStudents() {
-        const searchTerm = document.getElementById('searchStudent').value.toLowerCase();
-        const classFilter = document.getElementById('classFilter').value;
-        const branchFilter = normalizeKey(document.getElementById('branchFilter').value);
+        const searchTerm = document.getElementById('searchStudent').value;
+        const classSelect = document.getElementById('classFilter');
+        const classFilter = classSelect?.value || '';
+        const selectedClassName = classSelect?.selectedOptions?.[0]?.dataset?.className || classFilter;
+        const branchFilter = getSecretaryStudentListBranchFilter();
+        const sectionFilter = getSecretaryStudentListSectionFilter();
         filteredStudents = studentsData.filter(s => {
-          // Always match if no search term, else check search match
-          const matchSearch = !searchTerm || 
-                            (s.name && s.name.toLowerCase().includes(searchTerm)) ||
-                            (s.parent && s.parent.toLowerCase().includes(searchTerm)) ||
-                            (s.phone && s.phone.includes(searchTerm));
-          if (!matchSearch) return false;
+          if (!secretaryStudentMatchesSearch(s, searchTerm)) return false;
           
-          // ═══ APPLY SECRETARY'S BRANCH FILTER FIRST ═══
-          // This overrides UI filters to ensure data security
-          if (selectedBranchConfig) {
-            if (!s.branch || !s.branch.trim()) return false;
-            const normalizedStudentBranch = normalizeKey(s.branch);
-            if (normalizedStudentBranch !== selectedBranchConfig) return false;
-          }
-          
-          // Comparer les classes sans tenir compte des majuscules, espaces ou du format
-          // enregistré (texte, tableau, nom de classe ou identifiant Firebase).
-          if (classFilter) {
-            const wantedClass = normalizeKey(classFilter);
-            const rawValues = [s.classes, s.class, s.classe, s.className, s.class_name, s.classId, s.classeId, s.assignedClass, s.classAssigned, s.classeAffectee];
-            const studentClassKeys = new Set();
-            const addStudentClassKey = value => {
-              if (Array.isArray(value)) { value.forEach(addStudentClassKey); return; }
-              if (value && typeof value === 'object') {
-                addStudentClassKey(value.name || value.className || value.class || value.classe || value.id || '');
-                return;
-              }
-              String(value == null ? '' : value).split(',').map(v => v.trim()).filter(Boolean).forEach(valuePart => {
-                studentClassKeys.add(normalizeKey(valuePart));
-                const classRecord = (Array.isArray(classesData) ? classesData : []).find(c =>
-                  normalizeKey(c.id || '') === normalizeKey(valuePart) ||
-                  normalizeKey(c.name || c.className || c.class || c.classe || '') === normalizeKey(valuePart)
-                );
-                if (classRecord) studentClassKeys.add(normalizeKey(classRecord.name || classRecord.className || classRecord.class || classRecord.classe || classRecord.id || ''));
-              });
-            };
-            rawValues.forEach(addStudentClassKey);
-            if (!studentClassKeys.has(wantedClass)) return false;
-          }
-          
-          // Only apply branch filter if branch filter is selected (UI filter, secondary)
-          if (branchFilter) {
-            if (!s.branch || !s.branch.trim()) return false;
-            if (normalizeKey(s.branch) !== branchFilter) return false;
-          }
-          
+          const studentBranch = secretaryStudentBranch(s);
+          if (branchFilter && studentBranch !== branchFilter) return false;
+          if (sectionFilter && secretarySectionForStudent(s) !== sectionFilter) return false;
+          if (classFilter && !secretaryStudentMatchesClass(s, classFilter, branchFilter)) return false;
           return true;
         });
+
+        // Ajouter à la liste de la classe les inscriptions enregistrées même si elles
+        // n'ont pas encore créé de profil dans /students. Cela évite de perdre les élèves.
+        if (classFilter && studentViewFilter !== 'promoted_n3' && Array.isArray(inscriptionsData)) {
+          const normList = value => normalizeKey(String(value ?? '').trim());
+          const selected = normList(selectedClassName);
+          const seen = new Set(filteredStudents.map(s => normList(s.name || s.fullName || s.nomPrenom || s.nomComplet)).filter(Boolean));
+          inscriptionsData.forEach(reg => {
+            if (!reg) return;
+            let regClass = '';
+            try {
+              regClass = typeof getInscriptionClassForSecretary === 'function'
+                ? getInscriptionClassForSecretary(reg)
+                : (reg.classe || reg.class || reg.className || reg.classAssigned || reg.niveau || '');
+            } catch (_) {
+              regClass = '';
+            }
+            if (!regClass) regClass = reg.regAssignedClass || reg.assignedClass || reg.classeAffectee || reg.classAssigned || reg.classAssignedName || reg.className || reg.class_name || reg.classe || reg.class || reg.classes || reg.studentClass || reg.currentClass || reg.niveau || reg.level || '';
+            if (regClass && typeof regClass === 'object') regClass = regClass.name || regClass.className || regClass.class || regClass.classe || regClass.id || '';
+            if (normList(regClass) !== selected) return;
+            const regBranch = normalizeKey(
+              (typeof getInscriptionBranchForSecretary === 'function'
+                ? getInscriptionBranchForSecretary(reg)
+                : (reg.branch || reg.branche || reg.branchName || reg.schoolBranch || '')) || ''
+            );
+            if (selectedBranchConfig && regBranch && regBranch !== selectedBranchConfig) return;
+            if (branchFilter && regBranch && regBranch !== branchFilter) return;
+            const regName = String(reg.nomPrenom || reg.name || reg.fullName || reg.studentName || reg.nomEnfant || '').trim();
+            if (!regName) return;
+            const nameKey = normList(regName);
+            const reference = String(reg.reference || reg.codeUnique || reg.registrationReference || reg.id || '');
+            const sameReference = filteredStudents.some(s => reference && reference === String(s.reference || s.codeUnique || s.registrationReference || s.id || ''));
+            const sameNameStudent = filteredStudents.find(s => normList(s.name || s.fullName || s.nomPrenom || s.nomComplet) === nameKey);
+            const regParent = reg.chefNomPrenom || reg.parentName || reg.parent || reg.regParentName || reg.headOfFamilyName || '';
+            const regPhone = reg.chefTelephone || reg.parentPhone || reg.phone || reg.regParentPhone || reg.headOfFamilyPhone || '';
+            if (sameReference || seen.has(nameKey)) {
+              // Si le profil existe déjà, compléter ses champs vides avec l'inscription liée.
+              if (sameNameStudent) {
+                if (!sameNameStudent.parent && regParent) sameNameStudent.parent = regParent;
+                if (!sameNameStudent.parentName && regParent) sameNameStudent.parentName = regParent;
+                if (!sameNameStudent.phone && regPhone) sameNameStudent.phone = regPhone;
+                if (!sameNameStudent.parentPhone && regPhone) sameNameStudent.parentPhone = regPhone;
+                if (!sameNameStudent.gender && (reg.sexe || reg.gender || reg.sex || reg.regChildGender)) sameNameStudent.gender = reg.sexe || reg.gender || reg.sex || reg.regChildGender;
+              }
+              return;
+            }
+            const searchable = [regName, regParent, regPhone, regClass].join(' ').toLowerCase();
+            if (searchTerm && !searchable.includes(searchTerm)) return;
+            filteredStudents.push({
+              id: '',
+              _registrationOnly: true,
+              name: regName,
+              classes: [regClass],
+              class: regClass,
+              gender: reg.sexe || reg.gender || reg.sex || reg.regChildGender || '',
+              parent: regParent,
+              parentName: regParent,
+              phone: regPhone,
+              parentPhone: regPhone,
+              teacherId: '',
+              dateAdded: reg.dateInscription || reg.registrationDate || reg.createdDate || '',
+              branch: reg.branch || reg.branche || reg.branchName || reg.schoolBranch || '',
+              reference,
+              _sourceRegistration: reg
+            });
+            seen.add(nameKey);
+          });
+        }
         renderStudents();
+        updateDashboardCounters();
       }
 
       function populateClassFilter() {
         const select = document.getElementById('classFilter');
         if (!select) return;
-
-        // IMPORTANT : ne pas perdre la sélection après un rechargement Firebase
-        // (par exemple après modification d'une classe).
         const previousValue = select.value || '';
-
-        const branchEl = document.getElementById('branchFilter');
-        const branchFilter = normalizeKey(branchEl ? branchEl.value : '');
-        const lockedBranch = normalizeKey(
-          typeof getSecretaryLockedBranch === 'function'
-            ? getSecretaryLockedBranch()
-            : (typeof selectedBranchConfig !== 'undefined' ? selectedBranchConfig : '')
+        const previousLabel = select.selectedOptions?.[0]?.dataset?.className || previousValue;
+        const branchFilter = getSecretaryStudentListBranchFilter();
+        const sectionFilter = getSecretaryStudentListSectionFilter();
+        const lockedBranch = secretaryNormalizeBranch(
+          typeof getSecretaryLockedBranch === 'function' ? getSecretaryLockedBranch() :
+          (typeof selectedBranchConfig !== 'undefined' ? selectedBranchConfig : '')
         );
-
-        // Les classes affichées viennent de Gestion Académique (/classes), et non
-        // uniquement des élèves. Ainsi une classe récemment créée/modifiée reste visible.
         let source = Array.isArray(classesData) ? classesData.slice() : [];
+        if (!source.length && Array.isArray(allClassesData)) source = allClassesData.slice();
         const effectiveBranch = branchFilter || lockedBranch;
-        if (effectiveBranch) {
-          source = source.filter(c =>
-            normalizeKey(c.branch || c.branche || c.branchName || c.schoolBranch || '') === effectiveBranch
-          );
-        }
-
+        if (effectiveBranch) source = source.filter(record =>
+          secretaryNormalizeBranch(record.branch || record.branche || record.branchName || record.schoolBranch || '') === effectiveBranch
+        );
+        if (sectionFilter) source = source.filter(record => secretarySectionForClassRecord(record) === sectionFilter);
         const seen = new Set();
-        const classes = source
-          .map(c => String(c.name || c.className || c.class || c.classe || c.id || '').trim())
-          .filter(Boolean)
-          .filter(c => {
-            const key = normalizeKey(c);
-            if (seen.has(key)) return false;
-            seen.add(key);
-            return true;
-          })
-          .sort((a,b) => a.localeCompare(b));
-
+        const records = source.map(record => ({
+          record,
+          name: String(record.name || record.className || record.class || record.classe || '').trim(),
+          id: String(record.id || record.classId || '').trim(),
+          branch: secretaryNormalizeBranch(record.branch || record.branche || record.branchName || record.schoolBranch || '')
+        })).filter(item => item.name).filter(item => {
+          const key = item.id ? 'id:' + item.id : 'name:' + normalizeKey(item.name) + '|branch:' + item.branch;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        }).sort((a,b) => a.name.localeCompare(b.name) || a.branch.localeCompare(b.branch));
+        const nameCounts = new Map();
+        records.forEach(item => {
+          const key = normalizeKey(item.name);
+          nameCounts.set(key, (nameCounts.get(key) || 0) + 1);
+        });
         let options = '<option value="">Toutes les classes</option>';
-        classes.forEach(c => {
-          const safe = c.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
-          options += `<option value="${safe}">${safe}</option>`;
+        records.forEach(item => {
+          const value = item.id || item.name;
+          const label = nameCounts.get(normalizeKey(item.name)) > 1 && item.branch
+            ? item.name + ' — ' + formatBranchLabel(item.branch) : item.name;
+          const safeValue = value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+          const safeLabel = label.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          const safeName = item.name.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+          options += '<option value="' + safeValue + '" data-class-name="' + safeName + '">' + safeLabel + '</option>';
         });
         select.innerHTML = options;
-
-        // Restaurer la classe choisie après chaque rechargement.
-        // Si elle a été renommée, retrouver le même enregistrement par son ID.
         const pending = window.__secretaryPendingClassFilter;
         let restored = false;
-
-        if (previousValue && classes.some(c => normalizeKey(c) === normalizeKey(previousValue))) {
-          const matching = classes.find(c => normalizeKey(c) === normalizeKey(previousValue));
-          select.value = matching;
-          restored = true;
-        } else if (pending && pending.id) {
-          const renamedRecord = source.find(c => String(c.id || '') === String(pending.id));
-          const renamedName = renamedRecord
-            ? String(renamedRecord.name || renamedRecord.className || renamedRecord.class || renamedRecord.classe || '').trim()
-            : '';
-          if (renamedName && classes.some(c => normalizeKey(c) === normalizeKey(renamedName))) {
-            select.value = renamedName;
-            restored = true;
-          }
+        if (previousValue && [...select.options].some(option => option.value === previousValue)) {
+          select.value = previousValue; restored = true;
+        } else if (previousLabel) {
+          const match = [...select.options].find(option =>
+            normalizeKey(option.dataset.className || option.textContent) === normalizeKey(previousLabel)
+          );
+          if (match) { select.value = match.value; restored = true; }
         }
-
+        if (!restored && pending?.id) {
+          const match = records.find(item => item.id === String(pending.id));
+          if (match) { select.value = match.id || match.name; restored = true; }
+        }
         if (!restored) select.value = '';
         window.__secretaryPendingClassFilter = null;
-        // Le filtre doit fonctionner aussi lorsque les classes sont rechargées depuis Firebase.
-        select.disabled = classes.length === 0;
-        select.title = classes.length ? 'Choisir une classe pour filtrer les élèves' : 'Aucune classe disponible pour cette branche et cette année';
+        select.disabled = records.length === 0;
+        select.title = records.length ? 'Choisir une classe pour filtrer les élèves' :
+          'Aucune classe disponible pour cette branche et cette année';
       }
 
       function onStudentFilterBranchChange() {
         const classFilter = document.getElementById('classFilter');
         if (classFilter) classFilter.value = '';
+        populateStudentSectionFilter();
         populateClassFilter();
         filterStudents();
+        updateDashboardCounters();
+      }
+
+      function onStudentFilterSectionChange() {
+        const classFilter = document.getElementById('classFilter');
+        if (classFilter) classFilter.value = '';
+        populateClassFilter();
+        filterStudents();
+        updateDashboardCounters();
+      }
+
+      function populateStudentSectionFilter() {
+        const select = document.getElementById('studentSectionFilter');
+        if (!select) return;
+
+        const lockedSection = typeof getSecretaryLockedStudentSection === 'function'
+          ? getSecretaryLockedStudentSection()
+          : '';
+        const previousValue = lockedSection || secretaryNormalizeStudentSection(select.value);
+        const branch = getSecretaryStudentListBranchFilter();
+        const classes = Array.isArray(classesData) ? classesData : [];
+        const students = Array.isArray(studentsData) ? studentsData : [];
+        const sections = new Set();
+        if (lockedSection) sections.add(lockedSection);
+
+        classes.forEach(record => {
+          const recordBranch = secretaryNormalizeBranch(record.branch || record.branche || record.branchName || record.schoolBranch || '');
+          if (branch && recordBranch !== branch) return;
+          const section = secretarySectionForClassRecord(record);
+          if (section) sections.add(section);
+        });
+        students.forEach(student => {
+          if (branch && secretaryStudentBranch(student) !== branch) return;
+          const section = secretarySectionForStudent(student);
+          if (section) sections.add(section);
+        });
+
+        const labels = { creche: 'Crèche', maternelle: 'Maternelle', primaire: 'Primaire' };
+        const orderedSections = ['creche', 'maternelle', 'primaire'].filter(section => sections.has(section));
+        select.innerHTML = '<option value="">Toutes les sections</option>' +
+          orderedSections.map(section => `<option value="${section}">${labels[section]}</option>`).join('');
+        select.style.display = lockedSection || orderedSections.length > 1 ? '' : 'none';
+        select.disabled = !!lockedSection;
+        select.value = lockedSection || (orderedSections.includes(previousValue) ? previousValue : '');
       }
 
       function populateBranchFilter() {
@@ -7232,8 +8943,11 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         branches.forEach(b => options += `<option value="${b}">${formatBranchLabel(b)}</option>`);
         select.innerHTML = options;
 
-        if (accountBranchConfig) {
-          select.value = accountBranchConfig;
+        const lockedBranch = typeof getSecretaryLockedBranch === 'function'
+          ? getSecretaryLockedBranch()
+          : secretaryNormalizeBranch(accountBranchConfig || '');
+        if (lockedBranch) {
+          select.value = lockedBranch;
           select.disabled = true;
         } else {
           select.disabled = false;
@@ -7244,6 +8958,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
             select.value = '';
           }
         }
+        populateStudentSectionFilter();
       }
 
       function filterTeachers() {
@@ -7284,8 +8999,15 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
       function getBranchForClass(className) {
         const normalized = normalizeKey(className);
         if (!normalized) return '';
-        const classData = classesData.find(c => normalizeKey(c.name) === normalized);
-        return classData ? normalizeKey(classData.branch || classData.branche) : '';
+        const classRecords = (Array.isArray(allClassesData) && allClassesData.length) ? allClassesData : classesData;
+        const matches = classRecords.filter(record =>
+          [record.id,record.classId,record.name,record.className,record.class,record.classe]
+            .some(value => value && normalizeKey(value) === normalized)
+        );
+        const branches = [...new Set(matches
+          .map(record => secretaryNormalizeBranch(record.branch || record.branche || record.branchName || record.schoolBranch || ''))
+          .filter(Boolean))];
+        return branches.length === 1 ? branches[0] : '';
       }
 
       function getBranchForItem(item) {
@@ -7318,20 +9040,61 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         return key.charAt(0).toUpperCase() + key.slice(1);
       }
 
+      // Le compteur général ne dépend pas des filtres d'année ni de la complétude des anciennes fiches.
+      function getSecretaryRealEnrolledStudents(branchFilter = getSecretaryStudentListBranchFilter()) {
+        const allowedBranches = !accountCanViewAllStudents && typeof getSecretaryAllowedEnrollmentBranches === 'function'
+          ? getSecretaryAllowedEnrollmentBranches()
+          : [];
+        const sourceStudents = accountCanViewAllStudents && Array.isArray(allStudentsData)
+          ? allStudentsData
+          : (Array.isArray(studentsData) ? studentsData : []);
+        const targetBranch = secretaryNormalizeBranch(branchFilter || '');
+        const targetSection = getSecretaryStudentListSectionFilter();
+        const searchTerm = document.getElementById('searchStudent')?.value || '';
+
+        return sourceStudents.filter(student => {
+          if (!student) return false;
+
+          const status = String(student.status || student.statut || '').trim().toLowerCase();
+          if (['inactive', 'inactif', 'deleted', 'supprime', 'supprimé', 'archived', 'archive'].includes(status)) return false;
+
+          const branch = typeof secretaryStudentBranch === 'function'
+            ? secretaryStudentBranch(student)
+            : secretaryNormalizeBranch(student.branch || student.branche || student.branchName || student.schoolBranch || '');
+          if (targetBranch && branch !== targetBranch) return false;
+          if (targetSection && secretarySectionForStudent(student) !== targetSection) return false;
+          if (!secretaryStudentMatchesSearch(student, searchTerm)) return false;
+          // Un élève sans branche ne doit pas être compté dans le total d'un compte limité.
+          return !allowedBranches.length || (!!branch && allowedBranches.includes(branch));
+        });
+      }
+
       function getBranchMatchedCount(dataArray, accessor) {
-        if (!selectedBranchConfig) return dataArray.length;
-        return dataArray.filter(item => {
-          const branch = accessor(item);
-          return branch && branch === selectedBranchConfig;
+        const normalizeBranch = value => typeof secretaryNormalizeBranch === 'function'
+          ? secretaryNormalizeBranch(value || '')
+          : normalizeKey(value || '');
+        const selectedBranch = normalizeBranch(selectedBranchConfig || '');
+        if (!selectedBranch) return Array.isArray(dataArray) ? dataArray.length : 0;
+        return (Array.isArray(dataArray) ? dataArray : []).filter(item => {
+          const branch = normalizeBranch(accessor(item));
+          return !!branch && branch === selectedBranch;
         }).length;
       }
 
       function updateDashboardCounters() {
-        const studentCount = getBranchMatchedCount(studentsData, s => normalizeKey(s.branch || s.branche || s.branchName || s.schoolBranch));
-        const teacherCount = getBranchMatchedCount(teachersData, t => normalizeKey(t.branch || t.branche || t.branchName || t.schoolBranch));
+        // Employer la même normalisation que les filtres d'élèves (y compris les alias
+        // historiques tels que « Kacyiru-Maternelle ») pour éviter que le compteur baisse
+        // après la modification d'une fiche dont le nom de branche varie.
+        const studentCount = typeof getSecretaryRealEnrolledStudents === 'function'
+          ? getSecretaryRealEnrolledStudents().length
+          : getBranchMatchedCount(studentsData, s =>
+              typeof secretaryStudentBranch === 'function'
+                ? secretaryStudentBranch(s)
+                : (s.branch || s.branche || s.branchName || s.schoolBranch));
+        const teacherCount = getBranchMatchedCount(teachersData, t => t.branch || t.branche || t.branchName || t.schoolBranch);
         const bookCount = getBranchMatchedCount(booksData, b => getBranchForItem(b));
         const assignmentCount = getBranchMatchedCount(assignmentsData, a => getBranchForItem(a));
-        const inscriptionCount = getBranchMatchedCount(inscriptionsData, i => normalizeKey(i.branch || i.branche || i.branchName || i.schoolBranch));
+        const inscriptionCount = getBranchMatchedCount(inscriptionsData, i => i.branch || i.branche || i.branchName || i.schoolBranch);
 
         const statsStudentsEl = document.getElementById('statsStudents');
         if (statsStudentsEl) statsStudentsEl.innerText = studentCount;
@@ -7386,14 +9149,16 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         }
         if (document.getElementById('branchFilter')) {
           populateBranchFilter();
-          if (selectedBranchConfig) {
-            document.getElementById('branchFilter').value = selectedBranchConfig;
+          // Seule la branche liée au compte lui-même est imposée.
+          // Une préférence locale/ancien filtre ne doit pas cacher les autres élèves.
+          if (accountBranchConfig) {
+            document.getElementById('branchFilter').value = accountBranchConfig;
+          } else {
+            document.getElementById('branchFilter').value = '';
           }
         }
-        if (document.getElementById('classFilter')) {
-          if (selectedBranchConfig) {
-            document.getElementById('classFilter').value = '';
-          }
+        if (document.getElementById('classFilter') && !accountBranchConfig) {
+          document.getElementById('classFilter').value = '';
         }
         // Reconstruire le s?lecteur apr?s avoir fix? la branche de ce compte.
         if (document.getElementById('classFilter')) populateClassFilter();
@@ -7618,8 +9383,12 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           showNotification('Veuillez sélectionner une classe dans la liste déroulante', 'warning');
           return;
         }
+        const selectedBranchName = secretaryNormalizeBranch(
+          getSecretaryLockedBranch() || document.getElementById('studentBranch').value || ''
+        );
         const selectedClass = classesData.find(c =>
-          String(c.name || c.className || c.class || c.classe || '').trim().toUpperCase() === selectedClassName.trim().toUpperCase()
+          String(c.name || c.className || c.class || c.classe || '').trim().toUpperCase() === selectedClassName.trim().toUpperCase() &&
+          (!selectedBranchName || secretaryNormalizeBranch(c.branch || c.branche || c.branchName || c.schoolBranch || '') === selectedBranchName)
         );
         if (!selectedClass) {
           showNotification("La classe sélectionnée n’existe pas dans /classes. Veuillez créer la classe dans Gestion Académique.", 'danger');
@@ -7634,6 +9403,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         );
         const newClassName = String(selectedClass.name || selectedClass.className || selectedClass.class || selectedClass.classe || selectedClassName).trim();
         const classLevel = selectedClass.level || selectedClass.niveau || '';
+        const currentActiveYear = getActiveSecretarySchoolYear();
         const data = {
           name: fullName,
           firstName: firstName,
@@ -7641,15 +9411,32 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           prenom: firstName,
           nom: lastName,
           branch: getSecretaryLockedBranch() || selectedClass.branch || selectedClass.branche || document.getElementById('studentBranch').value,
+          branche: getSecretaryLockedBranch() || selectedClass.branch || selectedClass.branche || document.getElementById('studentBranch').value,
+          branchName: getSecretaryLockedBranch() || selectedClass.branch || selectedClass.branche || document.getElementById('studentBranch').value,
+          schoolBranch: getSecretaryLockedBranch() || selectedClass.branch || selectedClass.branche || document.getElementById('studentBranch').value,
           classes: newClassName,
           class: newClassName,
           classe: newClassName,
           className: newClassName,
           class_name: newClassName,
+          classroom: newClassName,
+          classAssigned: newClassName,
+          assignedClass: newClassName,
+          assignedClasses: [newClassName],
+          classeAffectee: newClassName,
+          classeAffectée: newClassName,
+          classeDemandee: newClassName,
           classId: selectedClass.id || selectedClass.classId || newClassName,
+          classID: selectedClass.id || selectedClass.classId || newClassName,
+          classeId: selectedClass.id || selectedClass.classId || newClassName,
+          classeID: selectedClass.id || selectedClass.classId || newClassName,
           level: classLevel,
           niveau: classLevel,
           classLevel,
+          academicYear: currentActiveYear,
+          anneeAcademique: currentActiveYear,
+          schoolYear: currentActiveYear,
+          year: currentActiveYear,
           gender: document.getElementById('studentGender').value,
           dob: document.getElementById('studentDob').value,
           parent: document.getElementById('studentParent').value,
@@ -7661,36 +9448,107 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
 
         try {
           if (id) {
-            await database.ref('students/' + id).update(data);
-            const student = studentsData.find(item => String(item.id) === String(id));
-            if (student) {
-              Object.assign(student, data, { classes: [newClassName] });
-              const classFilter = document.getElementById('classFilter');
-              if (classFilter && previousClassNames.has(normalizeKey(classFilter.value))) {
-                populateClassFilter();
-                classFilter.value = newClassName;
-              }
-              filterStudents();
+            // Écrire la fiche élève et les inscriptions actives liées dans une seule opération
+            // afin d'éviter qu'une classe affichée soit différente de celle réellement enregistrée.
+            const updates = {};
+            Object.keys(data).forEach(key => {
+              updates['students/' + id + '/' + key] = data[key];
+            });
+            updates['students/' + id + '/classes'] = [newClassName];
+            updates['students/' + id + '/assignedClasses'] = [newClassName];
+            ['class', 'classe', 'className', 'class_name', 'classroom', 'classAssigned', 'assignedClass', 'classeAffectee', 'classeDemandee'].forEach(key => {
+              updates['students/' + id + '/' + key] = newClassName;
+            });
+            const canonicalClassId = selectedClass.id || selectedClass.classId || newClassName;
+            ['classId', 'classID', 'classeId', 'classeID'].forEach(key => {
+              updates['students/' + id + '/' + key] = canonicalClassId;
+            });
+            ['branch', 'branche', 'branchName', 'schoolBranch'].forEach(key => {
+              updates['students/' + id + '/' + key] = data.branch;
+            });
+
+            const activeYear = String(typeof getActiveSecretarySchoolYear === 'function' ? getActiveSecretarySchoolYear() : '').trim();
+            const activeYearKey = typeof normalizeSecretarySchoolYear === 'function' ? normalizeSecretarySchoolYear(activeYear) : activeYear;
+            const enrollmentSnapshot = await database.ref('inscriptions-scolaires').once('value');
+            const linkedEnrollments = [];
+            enrollmentSnapshot.forEach(child => {
+              const enrollment = child.val() || {};
+              const linkedId = String(enrollment.studentId || enrollment.studentUid || enrollment.student_id || enrollment.eleveId || enrollment.eleve_id || '').trim();
+              if (linkedId !== String(id)) return;
+              const enrollmentYear = String(enrollment.academicYear || enrollment.schoolYear || enrollment.anneeScolaire || enrollment.anneeAcademique || enrollment.year || enrollment.annee || '').trim();
+              const enrollmentYearKey = typeof normalizeSecretarySchoolYear === 'function' ? normalizeSecretarySchoolYear(enrollmentYear) : enrollmentYear;
+              linkedEnrollments.push({ key: child.key, enrollment, yearKey: enrollmentYearKey });
+            });
+            // Priorité aux inscriptions explicitement de l'année active.
+            // Une inscription sans année n'est mise à jour que si elle est l'unique
+            // enregistrement lié et qu'aucune inscription datée n'existe : protection de l'historique.
+            const activeEnrollments = linkedEnrollments.filter(item => item.yearKey && item.yearKey === activeYearKey);
+            const datedEnrollments = linkedEnrollments.filter(item => item.yearKey);
+            const legacyEnrollments = linkedEnrollments.filter(item => !item.yearKey);
+            const enrollmentTargets = activeEnrollments.length
+              ? activeEnrollments
+              : (!datedEnrollments.length && legacyEnrollments.length === 1 ? legacyEnrollments : []);
+            if (!enrollmentTargets.length && linkedEnrollments.length) {
+              console.warn('Classe de la fiche élève mise à jour; aucune inscription n’a été modifiée car la période est ambiguë.', {
+                studentId: id, activeYear: activeYearKey, linkedEnrollments: linkedEnrollments.map(item => ({ id: item.key, year: item.yearKey || 'sans année' }))
+              });
             }
+            enrollmentTargets.forEach(item => {
+              const base = 'inscriptions-scolaires/' + item.key + '/';
+              ['class', 'classe', 'classes', 'className', 'class_name', 'classroom', 'classAssigned', 'assignedClass', 'classeAffectee', 'classeDemandee'].forEach(key => {
+                updates[base + key] = key === 'classes' ? [newClassName] : newClassName;
+              });
+              updates[base + 'assignedClasses'] = [newClassName];
+              const canonicalClassId = selectedClass.id || selectedClass.classId || newClassName;
+              ['classId', 'classID', 'classeId', 'classeID'].forEach(key => { updates[base + key] = canonicalClassId; });
+              ['branch', 'branche', 'branchName', 'schoolBranch'].forEach(key => { updates[base + key] = data.branch; });
+              ['level', 'niveau', 'classLevel'].forEach(key => { updates[base + key] = classLevel; });
+              updates[base + 'updatedAt'] = data.updatedAt;
+            });
+
+            await database.ref().update(updates);
+
+            const student = studentsData.find(item => String(item.id) === String(id));
+            if (student) Object.assign(student, data, { classes: [newClassName], class: newClassName, classe: newClassName, className: newClassName, class_name: newClassName });
+            const classFilter = document.getElementById('classFilter');
+            if (classFilter && previousClassNames.has(normalizeKey(classFilter.value))) {
+              populateClassFilter();
+              classFilter.value = newClassName;
+            }
+            filteredStudents = [...studentsData];
+            filterStudents();
+            // Rafraîchir les deux compteurs immédiatement après l'enregistrement,
+            // sans attendre le prochain cycle des écouteurs Firebase.
+            updateDashboardCounters();
           } else {
+            data.classes = [newClassName];
             data.dateAdded = new Date().toISOString();
-            await database.ref('students').push(data);
+            const newStudentRef = database.ref('students').push();
+            await newStudentRef.set(data);
           }
 
-          bootstrap.Modal.getInstance(document.getElementById('studentModal')).hide();
-          showNotification('Eleve enregistre et nom synchronise en base.', 'success');
+          bootstrap.Modal.getInstance(document.getElementById('studentModal'))?.hide();
+          showNotification('Élève enregistré. La classe et les inscriptions liées ont été synchronisées.', 'success');
         } catch (error) {
-          console.error('Erreur enregistrement eleve:', error);
-          showNotification('Erreur lors de l\'enregistrement en base de donnees.', 'danger');
+          console.error('Erreur enregistrement/synchronisation de l’élève:', error);
+          showNotification('Échec de l’enregistrement : aucune confirmation de mise à jour n’a été donnée. Vérifiez la connexion et les droits Firebase, puis réessayez. ' + (error?.message || ''), 'danger');
         }
       });
 
+      function generateTeacherAttendanceCode() {
+        const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        const bytes = new Uint8Array(8);
+        if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
+        else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+        return 'EFS-' + Array.from(bytes, b => alphabet[b % alphabet.length]).join('');
+      }
       function editTeacher(id) {
         const teacher = teachersData.find(t => t.uid === id || t.id === id);
         if (!teacher) return;
         document.getElementById('teacherId').value = teacher.uid || teacher.id;
         document.getElementById('teacherName').value = teacher.name || '';
         document.getElementById('teacherEmail').value = teacher.email || '';
+        document.getElementById('teacherCode').value = teacher.teacherCode || teacher.codeEnseignant || '';
         document.getElementById('teacherPhone').value = teacher.phone || '';
         document.getElementById('teacherSubject').value = teacher.subject || '';
         // set multi-select values
@@ -7710,6 +9568,15 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
       document.getElementById('teacherForm').addEventListener('submit', (e) => {
         e.preventDefault();
         const id = document.getElementById('teacherId').value;
+        let teacherCode = (document.getElementById('teacherCode').value || '').trim().toUpperCase();
+        if (!teacherCode) teacherCode = generateTeacherAttendanceCode();
+        const duplicateCode = (teachersData || []).find(t => String(t.teacherCode || t.codeEnseignant || '').trim().toUpperCase() === teacherCode && String(t.uid || t.id || '') !== String(id || ''));
+        if (duplicateCode) {
+          showNotification('This attendance code is already assigned to another teacher. Choose a different code.', 'warning');
+          document.getElementById('teacherCode').focus();
+          return;
+        }
+        document.getElementById('teacherCode').value = teacherCode;
         const branch = getSecretaryLockedBranch() || document.getElementById('teacherBranch').value;
         if (!branch) {
           showNotification("Veuillez sélectionner une branche pour l’enseignant.", 'warning');
@@ -7733,6 +9600,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           name: document.getElementById('teacherName').value,
           email: document.getElementById('teacherEmail').value,
           phone: document.getElementById('teacherPhone').value,
+          teacherCode: teacherCode,
           subject: document.getElementById('teacherSubject').value,
           branch: (branch || '').toString().trim().toLowerCase(),
           classes: validClasses,
@@ -7756,7 +9624,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         }
 
         bootstrap.Modal.getInstance(document.getElementById('teacherModal')).hide();
-        showNotification('Enseignant enregistré', 'success');
+        showNotification('Teacher saved. Attendance code: ' + teacherCode + ' - give it directly to that teacher.', 'success');
       });
 
       function deleteStudent(id) {
@@ -7776,18 +9644,27 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
 
       // ========== FONCTIONS D'IMPORTATION D'ÉLÈVES (avec conversion forcée en string) ==========
 
+      // Compatibilité avec les anciennes versions du formulaire d'importation.
+      // Cette remise à zéro est volontairement défensive : aucun état de conflit
+      // n'est actuellement utilisé par l'import Excel/Word.
+      function resetImportConflictState() {
+        const preview = document.getElementById('importPreviewContainer');
+        if (preview) preview.querySelectorAll('.import-conflict, .conflict-warning, [data-import-conflict]').forEach(el => {
+          el.classList.remove('import-conflict', 'conflict-warning');
+          el.removeAttribute('data-import-conflict');
+        });
+        const confirm = document.getElementById('confirmImportBtn');
+        if (confirm) confirm.disabled = true;
+      }
+      window.resetImportConflictState = resetImportConflictState;
+
       function openImportFileModal() {
         document.getElementById('importFileInput').value = '';
         document.getElementById('importFileInfo').textContent = 'Aucun fichier sélectionné';
         document.getElementById('importPreviewContainer').style.display = 'none';
         document.getElementById('confirmImportBtn').disabled = true;
         const importBranchSelect = document.getElementById('importBranchSelect');
-        if (importBranchSelect) {
-          importBranchSelect.value = '';
-          importBranchSelect.addEventListener('change', function() {
-            populateImportClassSelect();
-          });
-        }
+        if (importBranchSelect) importBranchSelect.value = '';
         populateImportClassSelect();
         populateImportAcademicYearSelect();
         importedStudentsData = [];
@@ -7827,7 +9704,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         return b;
       }
       function getSecretaryClassBranch(c){return secretaryNormalizeBranch(c?.branch||c?.branche||c?.branchName||'');}
-      function getSecretaryStudentClass(st){const v=st?.class||st?.classe||st?.classes||'';return Array.isArray(v)?(v[0]||''):v.toString().trim();}
+      function getSecretaryStudentClass(st){const v=st?.assignedClass||st?.classAssigned||st?.regAssignedClass||st?.classeAffectee||st?.classeAffectée||st?.classAssignedName||st?.currentClassName||st?.studentClassName||st?.class||st?.classe||st?.classes||'';const selected=Array.isArray(v)?(v[0]||''):v;return selected&&typeof selected==='object'?(selected.name||selected.className||selected.class||selected.classe||selected.id||''):String(selected||'').trim();}
       function getSecretaryProfile(){return (usersData||[]).find(u=>u.id===currentUser?.uid)||null;}
       function getSecretaryProfileBranch(){const u=getSecretaryProfile();return secretaryNormalizeBranch(u?.branch||u?.branche||u?.branchName||u?.schoolBranch||'');}
       function getSecretaryTransferBranches(){return SECRETARY_BRANCHES.slice();}
@@ -7847,7 +9724,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
       function getInscriptionClassForSecretary(i){
         const approved=isInscriptionApprovedForSecretary(i),st=getApprovedStudentProfile(i);
         if(approved&&st)return getSecretaryStudentClass(st)||i?.classe||i?.class||i?.niveau||'--';
-        return i?.classe||i?.class||i?.niveauMaternelle||i?.niveauPrimaire||i?.niveau||'--';
+        return i?.assignedClass||i?.classAssigned||i?.regAssignedClass||i?.classeAffectee||i?.classeAffectée||i?.classAssignedName||i?.currentClassName||i?.studentClassName||i?.classe||i?.class||i?.niveauMaternelle||i?.niveauPrimaire||i?.niveau||'--';
       }
       function getInscriptionYearForSecretary(i){
         const st=getApprovedStudentProfile(i);
@@ -7890,7 +9767,30 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         return studentsData.find(s=>(s.name||'').trim().toLowerCase()===name&&(!insc.dateNaissance||!s.dob||insc.dateNaissance===s.dob))||null;
       }
       function getSecretaryYearOptions(current){const now=new Date().getFullYear();let h='<option value="">-- Ann\u00e9e --</option>';for(let i=-1;i<=4;i++){const y=`${now+i}-${now+i+1}`;h+=`<option value="${y}" ${current===y?'selected':''}>${y}</option>`}return h;}
-      function getSecretaryClassOptions(branch,current){const b=secretaryNormalizeBranch(branch);let h='<option value="">-- Classe --</option>';const rows=(classesData||[]).filter(c=>{const cb=getSecretaryClassBranch(c);return !b||cb===b});rows.sort((a,z)=>(a.name||'').localeCompare(z.name||'')).forEach(c=>{const n=c.name||c.class||c.classe||'';h+=`<option value="${n}" ${normalizeKey(n)===normalizeKey(current)?'selected':''}>${n}${c.level?' ? '+c.level:''}</option>`});if(current&&!rows.some(c=>normalizeKey(c.name||c.class||c.classe)===normalizeKey(current)))h+=`<option value="${current}" selected>${current} ? actuel</option>`;return h;}
+      function getSecretaryClassesForYear(year, branch) {
+        const requestedYear = normalizeSecretarySchoolYear(year || '');
+        const requestedBranch = secretaryNormalizeBranch(branch || '');
+        const source = Array.isArray(allClassesData) && allClassesData.length ? allClassesData : (classesData || []);
+        let rows = source.filter(c => {
+          const classYear = normalizeSecretarySchoolYear(c.academicYear || c.anneeAcademique || c.schoolYear || c.year || '');
+          const classBranch = getSecretaryClassBranch(c);
+          if (requestedYear && classYear && classYear !== requestedYear) return false;
+          if (requestedYear && !classYear && requestedYear !== getActiveSecretarySchoolYear()) return false;
+          if (requestedBranch && classBranch && classBranch !== requestedBranch) return false;
+          return !!String(c.name || c.className || c.class || c.classe || '').trim();
+        });
+        const seen = new Set();
+        rows = rows.filter(c => { const name = normalizeKey(c.name || c.className || c.class || c.classe || ''); const key = [normalizeSecretarySchoolYear(c.academicYear || c.anneeAcademique || c.schoolYear || c.year || requestedYear), getSecretaryClassBranch(c), name].join('|'); if (!name || seen.has(key)) return false; seen.add(key); return true; });
+        return rows.sort((a, b) => String(a.name || a.className || a.class || a.classe || '').localeCompare(String(b.name || b.className || b.class || b.classe || ''), 'fr', { numeric: true }));
+      }
+      function getSecretaryClassOptions(branch, current, year) {
+        const b = secretaryNormalizeBranch(branch || '');
+        const rows = year ? getSecretaryClassesForYear(year, b) : (classesData || []).filter(c => { const cb = getSecretaryClassBranch(c); return !b || !cb || cb === b; });
+        let html = '<option value="">-- Classe --</option>';
+        rows.forEach(c => { const name = String(c.name || c.className || c.class || c.classe || '').trim(); if (!name) return; html += '<option value="' + name.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;') + '" ' + (normalizeKey(name) === normalizeKey(current) ? 'selected' : '') + '>' + name + (c.level ? ' · ' + c.level : '') + '</option>'; });
+        if (!year && current && !rows.some(c => normalizeKey(c.name || c.className || c.class || c.classe) === normalizeKey(current))) html += '<option value="' + current + '" selected>' + current + ' · actuel</option>';
+        return html;
+      }
       function secretaryAcademicYearFromDate(value){
         const d=value instanceof Date?new Date(value.getTime()):new Date(value||'');
         if(Number.isNaN(d.getTime())) return '';
@@ -7931,6 +9831,58 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         return ({comptable_index:'Comptable + index.html',index:'Index.html uniquement',comptable:'Comptable uniquement',secretary:'Secrétariat uniquement',all:'Toutes les origines'})[filter]||'Comptable + index.html';
       }
 
+      function getSecretaryRealEnrolledStudents(){
+        const activeYear=normalizeSecretarySchoolYear(getActiveSecretarySchoolYear());
+        const allowed=getSecretaryAllowedEnrollmentBranches();
+
+        // Compter les fiches élèves réellement chargées, sans déduplication par
+        // référence : plusieurs fiches légitimes peuvent partager une ancienne référence.
+        // Cela évite que le total du tableau de bord baisse artificiellement.
+        const sourceStudents = Array.isArray(allStudentsData) && allStudentsData.length ? allStudentsData : (studentsData||[]);
+        return sourceStudents.filter(st=>{
+          if(!st)return false;
+
+          const status=String(st.status||st.statut||'').trim().toLowerCase();
+          if(['inactive','inactif','deleted','supprime','supprimé','archived','archive'].includes(status))return false;
+
+          const rawYear=st.academicYear||st.anneeAcademique||st.schoolYear||st.year||'';
+          const year=normalizeSecretarySchoolYear(rawYear);
+          // Le compteur général inclut aussi les élèves d'autres années scolaires.
+          // Le filtre d'année reste appliqué séparément à la liste de travail.
+
+          const rawClass=[st.class,st.classe,st.classes,st.className,st.class_name,st.classroom,
+            st.assignedClass,st.classAssigned,st.classeAffectee,st['classeAffectée'],st.classeDemandee,
+            st.classId,st.classID,st.classeId,st.classeID]
+            .find(value=>value!==undefined&&value!==null&&(Array.isArray(value)?value.length>0:String(value).trim()!==''));
+          const classValue=Array.isArray(rawClass)?rawClass[0]:rawClass;
+          const classLabel=classValue&&typeof classValue==='object'
+            ? (classValue.name||classValue.className||classValue.class||classValue.classe||classValue.id||classValue.classId||'')
+            : (classValue||'');
+
+          const classRecords=Array.isArray(classesData)?classesData:[];
+          const classRecord=classRecords.find(cl=>[cl.id,cl.classId,cl.name,cl.className,cl.class,cl.classe]
+            .some(value=>value&&normalizeKey(value)===normalizeKey(classValue&&typeof classValue==='object'
+              ? (classValue.id||classValue.classId||classValue.name||classValue.className||classValue.class||classValue.classe||'')
+              : classValue||'')));
+          const rawBranch=st.branch||st.branche||st.branchName||st.schoolBranch||
+            classRecord?.branch||classRecord?.branche||classRecord?.branchName||classRecord?.schoolBranch||'';
+          const branch=secretaryNormalizeBranch(rawBranch);
+          // Ne pas éliminer les élèves si l'ancienne fiche n'a pas de branche.
+          if(allowed.length && branch && !allowed.includes(branch))return false;
+
+          // Une fiche enregistrée compte même si un ancien champ classe ou nom manque.
+          // Chaque fiche active est comptée une fois par enregistrement chargé.
+          // Ne pas fusionner les élèves sur la seule base d'une référence partagée.
+          return true;
+        });
+      }
+      function updateSecretaryRealEnrollmentCount(){
+        const realCount=getSecretaryRealEnrolledStudents().length;
+        const ids=['statsStudents','homeStatsStudents','secretaryRealEnrolledCount'];
+        ids.forEach(id=>{const el=document.getElementById(id);if(el)el.innerText=String(realCount);});
+        return realCount;
+      }
+
       function renderEnrolledStudents(){
         const tbody=document.getElementById('enrolledStudentsTable');if(!tbody)return;
         populateEnrolledBranchFilter();
@@ -7938,7 +9890,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         const branchFilter=secretaryNormalizeBranch(document.getElementById('enrolledBranchFilter')?.value||'');
         const q=(document.getElementById('searchEnrolled')?.value||'').toLowerCase().trim();
         const statusFilter=document.getElementById('enrolledStatusFilter')?.value||'';
-        const originFilter=document.getElementById('enrolledExportOriginFilter')?.value||'comptable_index';
+        const originFilter=document.getElementById('enrolledExportOriginFilter')?.value||'all';
         const yearFilter=document.getElementById('enrolledAcademicYearFilter')?.value||getActiveSecretarySchoolYear();
         const years=[...new Set((inscriptionsData||[]).map(i=>getInscriptionYearForSecretary(i)).filter(y=>y&&y!=='?'))].sort().reverse();
         const yearSel=document.getElementById('enrolledAcademicYearFilter');
@@ -8071,23 +10023,245 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
       function secretaryDuplicateScope(r){return ''; } // L’analyse « Toutes les années » peut détecter un même élève même si sa branche ou son année diffère.
       function secretaryDuplicateRecordFromInscription(i){const st=getApprovedStudentProfile(i);return {source:'inscriptions-scolaires',sourceLabel:'Inscription',id:i?.id||'',name:i?.nomPrenom||i?.name||st?.name||'',branch:getInscriptionBranchForSecretary(i),class:getInscriptionClassForSecretary(i),parent:i?.chefNomPrenom||st?.parent||'',phone:i?.chefTelephone||st?.parentPhone||st?.phone||'',dob:i?.dateNaissance||i?.dob||st?.dob||'',year:getInscriptionYearForSecretary(i),reference:i?.codeUnique||i?.reference||st?.reference||'',studentId:i?.studentId||'',createdAt:i?.dateCreated||i?.dateAdded||i?.createdAt||i?.date||'',raw:i};}
       function secretaryDuplicateRecordFromStudent(st){return {source:'students',sourceLabel:'Fiche élève',id:st?.id||'',name:st?.name||st?.nomPrenom||'',branch:secretaryNormalizeBranch(st?.branch||st?.branche||st?.branchName||''),class:getSecretaryStudentClass(st),parent:st?.parent||st?.parentName||'',phone:st?.parentPhone||st?.phone||'',dob:st?.dob||st?.dateNaissance||st?.birthDate||'',year:st?.academicYear||st?.anneeAcademique||'',reference:st?.reference||st?.codeUnique||'',studentId:st?.id||'',createdAt:st?.dateAdded||st?.createdAt||st?.dateCreated||'',raw:st};}
-      function secretaryDuplicateKeys(r){const scope=secretaryDuplicateScope(r),name=secretaryDuplicateValue(r.name),parent=secretaryDuplicateValue(r.parent),phone=secretaryDuplicatePhone(r.phone),dob=secretaryDuplicateValue(r.dob),ref=secretaryDuplicateValue(r.reference),keys=[];if(ref&&!String(r.reference).startsWith('-Oo')&&!String(r.reference).startsWith('-Op'))keys.push({k:'REF|'+scope+'|'+ref,label:'Même référence'});if(name&&phone.length>=9)keys.push({k:'NAMEPHONE|'+scope+'|'+name+'|'+phone,label:'Même nom + téléphone'});if(name&&dob)keys.push({k:'NAMEDOB|'+scope+'|'+name+'|'+dob,label:'Même nom + date de naissance'});if(name&&parent)keys.push({k:'NAMEPARENT|'+scope+'|'+name+'|'+parent,label:'Même nom + parent'});return keys;}
-      function secretaryDuplicateGroups(records){const n=records.length,parent=Array.from({length:n},(_,i)=>i),rank=Array(n).fill(0);const find=x=>{while(parent[x]!==x){parent[x]=parent[parent[x]];x=parent[x];}return x;};const union=(a,b)=>{a=find(a);b=find(b);if(a===b)return;if(rank[a]<rank[b])parent[a]=b;else{parent[b]=a;if(rank[a]===rank[b])rank[a]++;}};const keyMap=new Map();records.forEach((r,i)=>{secretaryDuplicateKeys(r).forEach(({k})=>{if(!keyMap.has(k))keyMap.set(k,[]);keyMap.get(k).push(i);});});keyMap.forEach(ids=>ids.slice(1).forEach(id=>union(ids[0],id)));const groupsMap=new Map();for(let i=0;i<n;i++){const root=find(i);if(!groupsMap.has(root))groupsMap.set(root,[]);groupsMap.get(root).push(i);}const groups=[];groupsMap.forEach(indices=>{if(indices.length<2)return;const reasons=new Set();const inSet=new Set(indices);for(const [key,ids] of keyMap.entries()){if(ids.filter(i=>inSet.has(i)).length>1){const label=key.split('|',2)[0]==='REF'?'Même référence':key.startsWith('NAMEPHONE')?'Même nom + téléphone':key.startsWith('NAMEDOB')?'Même nom + date de naissance':'Même nom + parent';reasons.add(label);}}const rows=indices.map(i=>records[i]);rows.sort((a,b)=>{const al=a.studentId?1:0,bl=b.studentId?1:0;if(al!==bl)return bl-al;return String(a.createdAt||'').localeCompare(String(b.createdAt||''));});groups.push({records:rows,reasons:[...reasons]});});return groups.sort((a,b)=>b.records.length-a.records.length);}
-
+      function secretaryDuplicateNameSimilarity(a,b){
+        const left=secretaryDuplicateValue(a),right=secretaryDuplicateValue(b);
+        if(!left||!right)return 0;
+        if(left===right)return 1;
+        const lt=left.split(' ').filter(Boolean),rt=right.split(' ').filter(Boolean);
+        const lset=new Set(lt),rset=new Set(rt);
+        let common=0;lset.forEach(t=>{if(rset.has(t))common++;});
+        const dice=(2*common)/Math.max(1,lset.size+rset.size);
+        const compactA=left.replace(/\s/g,''),compactB=right.replace(/\s/g,'');
+        if(Math.min(compactA.length,compactB.length)<4)return dice;
+        let prev=Array.from({length:compactB.length+1},(_,i)=>i);
+        for(let i=1;i<=compactA.length;i++){
+          const cur=[i];
+          for(let j=1;j<=compactB.length;j++)cur[j]=Math.min(cur[j-1]+1,prev[j]+1,prev[j-1]+(compactA[i-1]===compactB[j-1]?0:1));
+          prev=cur;
+        }
+        const edit=1-prev[compactB.length]/Math.max(compactA.length,compactB.length);
+        return Math.max(dice,edit);
+      }
+      function secretaryDuplicateCompare(a,b){
+        const reasons=[];
+        const refA=secretaryDuplicateValue(a.reference),refB=secretaryDuplicateValue(b.reference);
+        const generatedRef=v=>!v||String(v).startsWith('-Oo')||String(v).startsWith('-Op')||String(v).length>28;
+        const sameRef=!generatedRef(a.reference)&&!generatedRef(b.reference)&&refA===refB;
+        const nameScore=secretaryDuplicateNameSimilarity(a.name,b.name);
+        const phoneA=secretaryDuplicatePhone(a.phone),phoneB=secretaryDuplicatePhone(b.phone);
+        const samePhone=phoneA.length>=9&&phoneA===phoneB;
+        const dobA=secretaryDuplicateValue(a.dob),dobB=secretaryDuplicateValue(b.dob);
+        const sameDob=!!dobA&&dobA===dobB;
+        const parentA=secretaryDuplicateValue(a.parent),parentB=secretaryDuplicateValue(b.parent);
+        const sameParent=!!parentA&&parentA===parentB;
+        const classA=secretaryDuplicateValue(a.class),classB=secretaryDuplicateValue(b.class);
+        const sameClass=!!classA&&classA===classB;
+        const branchA=secretaryDuplicateValue(a.branch),branchB=secretaryDuplicateValue(b.branch);
+        const sameBranch=!branchA||!branchB||branchA===branchB;
+        if(sameRef)reasons.push('Même référence');
+        if(samePhone&&nameScore>=0.68)reasons.push('Même téléphone + nom proche');
+        if(samePhone&&sameParent)reasons.push('Même téléphone + parent');
+        if(sameDob&&nameScore>=0.58)reasons.push('Même date de naissance + nom proche');
+        if(sameParent&&nameScore>=0.72)reasons.push('Même parent + nom proche');
+        if(nameScore>=0.91&&sameClass&&(samePhone||sameParent||sameDob))reasons.push('Nom très proche + classe + autre indice');
+        if(nameScore>=0.97&&sameClass&&sameBranch)reasons.push('Nom exact + même classe (à vérifier)');
+        const duplicate=sameRef||(samePhone&&nameScore>=0.68)||(sameDob&&nameScore>=0.58)||(sameParent&&nameScore>=0.72)||(nameScore>=0.91&&sameClass&&(samePhone||sameParent||sameDob))||(nameScore>=0.97&&sameClass&&sameBranch);
+        return {duplicate,reasons,nameScore,samePhone,sameDob,sameParent,sameClass,sameRef};
+      }
+      function secretaryDuplicateKeys(r){
+        const name=secretaryDuplicateValue(r.name),parent=secretaryDuplicateValue(r.parent),phone=secretaryDuplicatePhone(r.phone),dob=secretaryDuplicateValue(r.dob),ref=secretaryDuplicateValue(r.reference),keys=[];
+        if(ref&&!String(r.reference).startsWith('-Oo')&&!String(r.reference).startsWith('-Op')&&String(r.reference).length<28)keys.push({k:'REF|'+ref,label:'Même référence'});
+        if(name&&phone.length>=9)keys.push({k:'NAMEPHONE|'+name+'|'+phone,label:'Même nom + téléphone'});
+        if(name&&dob)keys.push({k:'NAMEDOB|'+name+'|'+dob,label:'Même nom + date de naissance'});
+        if(name&&parent)keys.push({k:'PARENT|'+parent+'|'+name,label:'Même nom + parent'});
+        return keys;
+      }
+      function secretaryDuplicateGroups(records){
+        const n=records.length,parent=Array.from({length:n},(_,i)=>i),rank=Array(n).fill(0);
+        const find=x=>{while(parent[x]!==x){parent[x]=parent[parent[x]];x=parent[x];}return x;};
+        const union=(a,b)=>{a=find(a);b=find(b);if(a===b)return;if(rank[a]<rank[b])parent[a]=b;else{parent[b]=a;if(rank[a]===rank[b])rank[a]++;}};
+        const keyMap=new Map();
+        records.forEach((r,i)=>secretaryDuplicateKeys(r).forEach(({k})=>{if(!keyMap.has(k))keyMap.set(k,[]);keyMap.get(k).push(i);}));
+        keyMap.forEach(ids=>ids.slice(1).forEach(id=>union(ids[0],id)));
+        // Compare uniquement les candidats partageant un indice : plus rapide sur les grandes bases.
+        const candidatePairs=new Set();
+        const buckets=new Map();
+        records.forEach((r,i)=>{
+          const phone=secretaryDuplicatePhone(r.phone),dob=secretaryDuplicateValue(r.dob),parentName=secretaryDuplicateValue(r.parent),ref=secretaryDuplicateValue(r.reference);
+          const values=[];
+          if(phone.length>=9)values.push('P|'+phone);
+          if(dob)values.push('D|'+dob);
+          if(parentName)values.push('F|'+parentName);
+          if(ref&&!String(r.reference).startsWith('-Oo')&&!String(r.reference).startsWith('-Op')&&String(r.reference).length<28)values.push('R|'+ref);
+          const name=secretaryDuplicateValue(r.name),className=secretaryDuplicateValue(r.class);
+          if(name&&className)values.push('N|'+name+'|'+className+'|'+secretaryDuplicateValue(r.branch));
+          values.forEach(key=>{if(!buckets.has(key))buckets.set(key,[]);buckets.get(key).push(i);});
+        });
+        buckets.forEach(ids=>{
+          if(ids.length<2)return;
+          for(let a=0;a<ids.length;a++)for(let b=a+1;b<ids.length;b++)candidatePairs.add(ids[a]+'|'+ids[b]);
+        });
+        candidatePairs.forEach(pair=>{
+          const [i,j]=pair.split('|').map(Number);
+          const match=secretaryDuplicateCompare(records[i],records[j]);
+          if(match.duplicate)union(i,j);
+        });
+        const groupsMap=new Map();
+        for(let i=0;i<n;i++){const root=find(i);if(!groupsMap.has(root))groupsMap.set(root,[]);groupsMap.get(root).push(i);}
+        const groups=[];
+        groupsMap.forEach(indices=>{
+          if(indices.length<2)return;
+          const rows=indices.map(i=>records[i]);
+          const reasons=new Set();
+          for(let i=0;i<rows.length;i++)for(let j=i+1;j<rows.length;j++){
+            const match=secretaryDuplicateCompare(rows[i],rows[j]);
+            match.reasons.forEach(reason=>reasons.add(reason));
+            if(match.nameScore>=0.78&&match.samePhone)reasons.add('Nom similaire + téléphone concordant');
+          }
+          rows.sort((a,b)=>{
+            const al=a.studentId?1:0,bl=b.studentId?1:0;
+            if(al!==bl)return bl-al;
+            return String(a.createdAt||'').localeCompare(String(b.createdAt||''));
+          });
+          groups.push({records:rows,reasons:[...reasons]});
+        });
+        return groups.sort((a,b)=>b.records.length-a.records.length);
+      }
       function secretaryDuplicateEscape(v){return String(v??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));}
-      function secretaryDuplicatePopulateFilters(){const branchEl=document.getElementById('secretaryDuplicateBranchFilter'),yearEl=document.getElementById('secretaryDuplicateYearFilter');if(!branchEl||!yearEl)return;const allowed=getSecretaryAllowedEnrollmentBranches();const oldB=branchEl.value,oldY=yearEl.value;branchEl.innerHTML='<option value="">Toutes les branches autorisées</option>'+allowed.map(b=>'<option value="'+secretaryDuplicateEscape(b)+'">'+secretaryDuplicateEscape(secretaryBranchLabel(b))+'</option>').join('');branchEl.value=allowed.includes(oldB)?oldB:'';const ys=new Set([getActiveSecretarySchoolYear()]);(inscriptionsData||[]).forEach(i=>{const y=getInscriptionYearForSecretary(i);if(y&&y!=='?')ys.add(y);});(studentsData||[]).forEach(s=>{const y=secretaryDuplicateYear(s.academicYear||s.anneeAcademique);if(y&&y!=='?')ys.add(y);});const sorted=[...ys].sort((a,b)=>b.localeCompare(a));yearEl.innerHTML='<option value="">Toutes les années</option>'+sorted.map(y=>'<option value="'+secretaryDuplicateEscape(y)+'">'+secretaryDuplicateEscape(y)+(y===getActiveSecretarySchoolYear()?' — active':'')+'</option>').join('');yearEl.value=sorted.includes(oldY)?oldY:'';}
-      function secretaryDuplicateIsAllowed(r,branchFilter,yearFilter){const b=secretaryNormalizeBranch(r.branch),y=secretaryDuplicateYear(r.year);if(!b||!getSecretaryAllowedEnrollmentBranches().includes(b))return false;if(branchFilter&&b!==secretaryNormalizeBranch(branchFilter))return false;if(yearFilter&&y!==yearFilter)return false;const status=String(r.raw?.status||r.raw?.statut||'').toLowerCase();return !['inactive','inactif','deleted','supprime','supprimé'].includes(status);}
+      function secretaryDuplicatePopulateFilters(studentRecords=studentsData,inscriptionRecords=inscriptionsData){const branchEl=document.getElementById('secretaryDuplicateBranchFilter'),yearEl=document.getElementById('secretaryDuplicateYearFilter');if(!branchEl||!yearEl)return;const allowed=getSecretaryAllowedEnrollmentBranches();const oldB=branchEl.value,oldY=yearEl.value;branchEl.innerHTML='<option value="">Toutes les branches autorisées</option>'+allowed.map(b=>'<option value="'+secretaryDuplicateEscape(b)+'">'+secretaryDuplicateEscape(secretaryBranchLabel(b))+'</option>').join('');branchEl.value=allowed.includes(oldB)?oldB:'';const ys=new Set([getActiveSecretarySchoolYear()]);(inscriptionRecords||[]).forEach(i=>{const y=getInscriptionYearForSecretary(i);if(y&&y!=='?')ys.add(y);});(studentRecords||[]).forEach(s=>{const y=secretaryDuplicateYear(s.academicYear||s.anneeAcademique);if(y&&y!=='?')ys.add(y);});const sorted=[...ys].sort((a,b)=>b.localeCompare(a));yearEl.innerHTML='<option value="">Toutes les années</option>'+sorted.map(y=>'<option value="'+secretaryDuplicateEscape(y)+'">'+secretaryDuplicateEscape(y)+(y===getActiveSecretarySchoolYear()?' — active':'')+'</option>').join('');yearEl.value=sorted.includes(oldY)?oldY:'';}
+      function secretaryDuplicateIsAllowed(r,branchFilter,yearFilter){const b=secretaryNormalizeBranch(r.branch),y=secretaryDuplicateYear(r.year),allowed=getSecretaryAllowedEnrollmentBranches();if(b&&!allowed.includes(b))return false;if(branchFilter&&b!==secretaryNormalizeBranch(branchFilter))return false;if(yearFilter&&y!==yearFilter)return false;const status=String(r.raw?.status||r.raw?.statut||'').toLowerCase();return !['inactive','inactif','deleted','supprime','supprimé','archived','archive'].includes(status);}
       function secretaryDuplicateRender(){const body=document.getElementById('secretaryDuplicateTableBody');if(!body)return;const groups=secretaryDuplicateState.groups,selected=secretaryDuplicateState.selected,rows=[];groups.forEach((g,gi)=>g.records.forEach((r,ri)=>rows.push({r,gi,ri,reasons:g.reasons})));if(!rows.length){body.innerHTML='<tr><td colspan="11" class="text-center text-success py-5"><i class="bi bi-check-circle fs-3 d-block mb-2"></i>Aucun doublon détecté avec les critères actuels.</td></tr>';return;}body.innerHTML=rows.map(({r,gi,ri,reasons})=>{const key=r.source+'|'+r.id,checked=selected.has(key),isKeep=ri===0,ref=secretaryDuplicateEscape(r.reference||r.id),reason=secretaryDuplicateEscape(reasons.join(', '));const linked=r.source==='students'?((inscriptionsData||[]).filter(i=>i.studentId===r.id).length):0;const src=JSON.stringify(String(r.source||'')),rid=JSON.stringify(String(r.id||''));return `<tr><td><input class="form-check-input secretary-duplicate-check" type="checkbox" ${checked?'checked':''} onchange='toggleSecretaryDuplicateSelection(${src},${rid},this.checked)'></td><td><span class="badge bg-secondary">G${gi+1}</span> ${isKeep?'<span class="badge bg-light text-dark ms-1">Conserver suggéré</span>':''}</td><td><strong>${secretaryDuplicateEscape(r.name||'Élève sans nom')}</strong></td><td>${secretaryDuplicateEscape(r.sourceLabel)}${linked?' <small class="text-muted">('+linked+' inscription(s) liée(s))</small>':''}</td><td>${secretaryDuplicateEscape(secretaryBranchLabel(r.branch))}</td><td>${secretaryDuplicateEscape(r.class||'--')}</td><td>${secretaryDuplicateEscape(r.parent||'?')}<br><small class="text-muted">${secretaryDuplicateEscape(r.phone||'')}</small></td><td>${secretaryDuplicateEscape(secretaryDuplicateYear(r.year))}</td><td><small>${ref}</small></td><td><span class="badge ${reasons.some(x=>x.includes('téléphone')||x.includes('référence')||x.includes('naissance'))?'bg-danger':'bg-warning text-dark'}">${reason}</span></td><td><button class="btn btn-sm btn-outline-danger" title="Effacer cet enregistrement" onclick='deleteOneSecretaryDuplicate(${src},${rid})'><i class="bi bi-trash3"></i></button></td></tr>`;}).join('');}
 
-      async function openSecretaryDuplicatesFromStudents(){switchSection('duplicates');const year=document.getElementById('secretaryDuplicateYearFilter');if(year)year.value='';await analyzeSecretaryStudentDuplicates();}
+      async function openSecretaryDuplicatesFromStudents(){switchSection('duplicates');const branch=document.getElementById('secretaryDuplicateBranchFilter'),year=document.getElementById('secretaryDuplicateYearFilter');if(branch)branch.value='';if(year)year.value='';await analyzeSecretaryStudentDuplicates();}
+
+      // Entrées explicites pour les boutons d'analyse de la section Élèves.
+      // Elles affichent les erreurs dans l'interface au lieu de laisser un clic sans retour visible.
+      async function runSecretaryDuplicateAnalysis(button){
+        const original = button ? button.innerHTML : '';
+        if (button) { button.disabled = true; button.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Analyse...'; }
+        try {
+          await analyzeSecretaryStudentDuplicates();
+        } catch (error) {
+          console.error('Erreur pendant l’analyse des doublons élèves :', error);
+          const body = document.getElementById('secretaryDuplicateTableBody');
+          if (body) body.innerHTML = '<tr><td colspan="11" class="text-center text-danger py-4">L’analyse a échoué : '+secretaryDuplicateEscape(error && error.message ? error.message : error)+'. Vérifiez la connexion et les autorisations, puis réessayez.</td></tr>';
+          if (typeof showNotification === 'function') showNotification('Échec de l’analyse des doublons : '+(error && error.message ? error.message : error), 'danger');
+        } finally {
+          if (button) { button.disabled = false; button.innerHTML = original; }
+        }
+      }
+
+      async function runSecretaryDuplicateAnalysisFromStudents(button){
+        const original = button ? button.innerHTML : '';
+        if (button) { button.disabled = true; button.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Analyse...'; }
+        try {
+          await openSecretaryDuplicatesFromStudents();
+        } catch (error) {
+          console.error('Erreur du bouton d’analyse des doublons élèves :', error);
+          const body = document.getElementById('secretaryDuplicateTableBody');
+          if (body) body.innerHTML = '<tr><td colspan="11" class="text-center text-danger py-4">L’analyse a échoué : '+secretaryDuplicateEscape(error && error.message ? error.message : error)+'. Vérifiez la connexion et les autorisations, puis réessayez.</td></tr>';
+          if (typeof showNotification === 'function') showNotification('Échec de l’analyse des doublons : '+(error && error.message ? error.message : error), 'danger');
+        } finally {
+          if (button) { button.disabled = false; button.innerHTML = original; }
+        }
+      }
+
+      async function runSecretaryStudentImportAnalysis(button){
+        const buttons = ['analyzeImportBtnTop', 'analyzeImportBtn']
+          .map(id => document.getElementById(id)).filter(Boolean);
+        const originals = new Map(buttons.map(btn => [btn, btn.innerHTML]));
+        buttons.forEach(btn => { btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Analyse en cours…'; });
+        try {
+          await analyzeImportedStudents();
+        } catch (error) {
+          console.error('Erreur du bouton Analyser dans l’import des élèves :', error);
+          const summary = document.getElementById('importAnalysisSummary');
+          if (summary) { summary.className = 'alert alert-danger py-2 small'; summary.textContent = 'L’analyse a échoué : '+(error && error.message ? error.message : error)+'. Vérifiez la connexion, la branche et l’année académique, puis réessayez.'; }
+          const confirmButton = document.getElementById('confirmImportBtn');
+          if (confirmButton) confirmButton.disabled = true;
+          if (typeof showNotification === 'function') showNotification('Échec de l’analyse des élèves : '+(error && error.message ? error.message : error), 'danger');
+        } finally {
+          buttons.forEach(btn => {
+            btn.innerHTML = originals.get(btn) || '<i class="bi bi-search me-1"></i>Analyser';
+            btn.disabled = !Array.isArray(importedStudentsData) || importedStudentsData.length === 0;
+          });
+        }
+      }
 
       function updateSecretaryDuplicateSelectedCount(){const el=document.getElementById('secretaryDuplicateSelectedCount');if(el)el.textContent=String(secretaryDuplicateState.selected.size);const master=document.getElementById('secretaryDuplicateMasterCheck');if(master){const checks=[...document.querySelectorAll('.secretary-duplicate-check')];master.checked=checks.length>0&&checks.every(c=>c.checked);master.indeterminate=checks.some(c=>c.checked)&&!master.checked;}}
-      function selectAllSecretaryDuplicates(checked){secretaryDuplicateState.selected=new Set();if(checked)secretaryDuplicateState.records.forEach(r=>secretaryDuplicateState.selected.add(r.source+'|'+r.id));secretaryDuplicateRender();updateSecretaryDuplicateSelectedCount();}
+      function selectAllSecretaryDuplicates(checked){
+        secretaryDuplicateState.selected=new Set();
+        if(checked)secretaryDuplicateState.groups.forEach(group=>group.records.slice(1).forEach(r=>secretaryDuplicateState.selected.add(r.source+'|'+r.id)));
+        secretaryDuplicateRender();
+        updateSecretaryDuplicateSelectedCount();
+      }
       function toggleSecretaryDuplicateSelection(source,id,checked){const key=source+'|'+id;if(checked)secretaryDuplicateState.selected.add(key);else secretaryDuplicateState.selected.delete(key);updateSecretaryDuplicateSelectedCount();}
-      async function analyzeSecretaryStudentDuplicates(){const body=document.getElementById('secretaryDuplicateTableBody');if(body)body.innerHTML='<tr><td colspan="11" class="text-center py-5"><i class="bi bi-arrow-repeat spin me-2"></i>Analyse en cours...</td></tr>';secretaryDuplicatePopulateFilters();const branch=document.getElementById('secretaryDuplicateBranchFilter')?.value||'',year=document.getElementById('secretaryDuplicateYearFilter')?.value||'';let allStudentRecords=studentsData||[];try{const snap=await database.ref('students').once('value');allStudentRecords=[];snap.forEach(child=>allStudentRecords.push({id:child.key,...(child.val()||{})}));}catch(err){console.error('Impossible de relire toutes les fiches élèves pour la détection des doublons:',err);if(body)body.innerHTML='<tr><td colspan="11" class="text-center text-danger py-4">Impossible de lire toutes les fiches élèves. Vérifiez votre connexion et vos autorisations.</td></tr>';throw err;}const inscriptionRecords=(inscriptionsData||[]).map(secretaryDuplicateRecordFromInscription).filter(r=>secretaryDuplicateIsAllowed(r,branch,year));const studentRecords=allStudentRecords.map(secretaryDuplicateRecordFromStudent).filter(r=>secretaryDuplicateIsAllowed(r,branch,year));const inscriptionGroups=secretaryDuplicateGroups(inscriptionRecords),studentGroups=secretaryDuplicateGroups(studentRecords);secretaryDuplicateState.groups=[...inscriptionGroups,...studentGroups].map(g=>({records:g.records,reasons:g.reasons}));secretaryDuplicateState.records=secretaryDuplicateState.groups.flatMap(g=>g.records);const validKeys=new Set(secretaryDuplicateState.records.map(r=>r.source+'|'+r.id));secretaryDuplicateState.selected=new Set([...secretaryDuplicateState.selected].filter(k=>validKeys.has(k)));document.getElementById('secretaryDuplicateGroupCount').textContent=secretaryDuplicateState.groups.length;document.getElementById('secretaryDuplicateRecordCount').textContent=secretaryDuplicateState.records.length;document.getElementById('secretaryDuplicateInscriptionBadge').textContent='Doublons d’inscriptions : '+inscriptionGroups.reduce((n,g)=>n+g.records.length,0);document.getElementById('secretaryDuplicateStudentBadge').textContent='Doublons de fiches élèves : '+studentGroups.reduce((n,g)=>n+g.records.length,0);secretaryDuplicateRender();updateSecretaryDuplicateSelectedCount();return secretaryDuplicateState;}
-
+      let secretaryDuplicateAnalysisPromise=null;
+      let secretaryDuplicateAnalysisQueued=false;
+      async function analyzeSecretaryStudentDuplicates(){
+        secretaryDuplicateAnalysisQueued=true;
+        if(secretaryDuplicateAnalysisPromise)return secretaryDuplicateAnalysisPromise;
+        secretaryDuplicateAnalysisPromise=(async()=>{
+          let result;
+          do{
+            secretaryDuplicateAnalysisQueued=false;
+            result=await analyzeSecretaryStudentDuplicatesOnce();
+          }while(secretaryDuplicateAnalysisQueued);
+          return result;
+        })();
+        try{return await secretaryDuplicateAnalysisPromise;}
+        finally{secretaryDuplicateAnalysisPromise=null;}
+      }
+      async function analyzeSecretaryStudentDuplicatesOnce(){
+        const body=document.getElementById('secretaryDuplicateTableBody');
+        const status=document.getElementById('secretaryDuplicateAnalysisStatus');
+        const startedAt=Date.now();
+        if(body)body.innerHTML='<tr><td colspan="11" class="text-center py-5"><i class="bi bi-arrow-repeat spin me-2"></i>Lecture complète de la base et recherche des doublons...</td></tr>';
+        if(status)status.textContent='Lecture des fiches élèves et des inscriptions dans toutes les branches autorisées…';
+        let allStudentRecords=[],allInscriptionRecords=[];
+        try{
+          const [studentSnap,inscriptionSnap]=await Promise.all([
+            database.ref('students').once('value'),
+            database.ref('inscriptions-scolaires').once('value')
+          ]);
+          studentSnap.forEach(child=>allStudentRecords.push({...((child.val())||{}),id:child.key}));
+          inscriptionSnap.forEach(child=>allInscriptionRecords.push({...((child.val())||{}),id:child.key}));
+        }catch(err){
+          console.error('Impossible de relire les fiches et inscriptions pour la détection des doublons:',err);
+          if(body)body.innerHTML='<tr><td colspan="11" class="text-center text-danger py-4">Impossible de lire toute la base des élèves et des inscriptions. Vérifiez la connexion et les autorisations.</td></tr>';
+          if(status)status.textContent='Analyse interrompue : la base complète n’a pas pu être lue. Vérifiez la connexion et les autorisations, puis réessayez.';
+          throw err;
+        }
+        secretaryDuplicatePopulateFilters(allStudentRecords,allInscriptionRecords);
+        const branch=document.getElementById('secretaryDuplicateBranchFilter')?.value||'';
+        const year=document.getElementById('secretaryDuplicateYearFilter')?.value||'';
+        const inscriptionRecords=allInscriptionRecords.map(secretaryDuplicateRecordFromInscription).filter(r=>secretaryDuplicateIsAllowed(r,branch,year));
+        const studentRecords=allStudentRecords.map(secretaryDuplicateRecordFromStudent).filter(r=>secretaryDuplicateIsAllowed(r,branch,year));
+        if(status)status.textContent='Comparaison de '+studentRecords.length+' fiche(s) élève et '+inscriptionRecords.length+' inscription(s)…';
+        const inscriptionGroups=secretaryDuplicateGroups(inscriptionRecords);
+        const studentGroups=secretaryDuplicateGroups(studentRecords);
+        secretaryDuplicateState.groups=[...inscriptionGroups,...studentGroups].map(g=>({records:g.records,reasons:g.reasons}));
+        secretaryDuplicateState.records=secretaryDuplicateState.groups.flatMap(g=>g.records);
+        const validKeys=new Set(secretaryDuplicateState.records.map(r=>r.source+'|'+r.id));
+        secretaryDuplicateState.selected=new Set([...secretaryDuplicateState.selected].filter(k=>validKeys.has(k)));
+        const groupCount=document.getElementById('secretaryDuplicateGroupCount');
+        const recordCount=document.getElementById('secretaryDuplicateRecordCount');
+        const inscriptionBadge=document.getElementById('secretaryDuplicateInscriptionBadge');
+        const studentBadge=document.getElementById('secretaryDuplicateStudentBadge');
+        if(groupCount)groupCount.textContent=String(secretaryDuplicateState.groups.length);
+        if(recordCount)recordCount.textContent=String(secretaryDuplicateState.records.length);
+        if(inscriptionBadge)inscriptionBadge.textContent="Doublons d'inscriptions : "+inscriptionGroups.reduce((n,g)=>n+g.records.length,0);
+        if(studentBadge)studentBadge.textContent='Doublons de fiches élèves : '+studentGroups.reduce((n,g)=>n+g.records.length,0);
+        secretaryDuplicateRender();
+        updateSecretaryDuplicateSelectedCount();
+        if(status){
+          const scope=[branch?secretaryBranchLabel(branch):'toutes les branches autorisées',year||'toutes les années'].join(' · ');
+          status.textContent='Analyse terminée en '+((Date.now()-startedAt)/1000).toFixed(1)+' s : '+studentRecords.length+' fiche(s) élève et '+inscriptionRecords.length+' inscription(s) examinées · '+scope+'.';
+        }
+        return secretaryDuplicateState;
+      }
       async function deleteOneSecretaryDuplicate(source,id){const key=source+'|'+id;const r=secretaryDuplicateState.records.find(x=>x.source===source&&x.id===id);if(!r)return;if(!confirm('Effacer « '+(r.name||'Élève')+' » ? L’enregistrement sera placé dans la Corbeille et pourra être restauré.'))return;try{await moveToSecretaryTrash(source,id,{source:'secretary-duplicates',reason:'Doublon d’élève / inscription détecté par l’analyse',label:r.name||id});secretaryDuplicateState.selected.delete(key);if(source==='students')studentsData=(studentsData||[]).filter(s=>s.id!==id);else inscriptionsData=(inscriptionsData||[]).filter(i=>i.id!==id);renderEnrolledStudents();await analyzeSecretaryStudentDuplicates();showNotification('Doublon placé dans la Corbeille.','success');}catch(e){console.error('Erreur suppression doublon:',e);showNotification('Erreur : '+e.message,'danger');}}
-      async function deleteSelectedSecretaryDuplicates(){const keys=[...secretaryDuplicateState.selected];if(!keys.length){showNotification('Sélectionnez au moins un doublon à effacer.','warning');return;}const labels=keys.map(k=>secretaryDuplicateState.records.find(r=>r.source+'|'+r.id===k)?.name).filter(Boolean);if(!confirm('Effacer '+keys.length+' enregistrement(s) sélectionné(s) ?\n\nIls seront déplacés dans la Corbeille et pourront être restaurés.\n\nVérifiez que vous avez conservé au moins un enregistrement de chaque groupe.'))return;let ok=0,errors=0;for(const key of keys){const [source,...idParts]=key.split('|'),id=idParts.join('|');try{const r=secretaryDuplicateState.records.find(x=>x.source===source&&x.id===id);if(!r)continue;const moved=await moveToSecretaryTrash(source,id,{source:'secretary-duplicates',reason:'Doublon d’élève / inscription sélectionné dans Secretary',label:r.name||id});if(moved){ok++;secretaryDuplicateState.selected.delete(key);if(source==='students')studentsData=(studentsData||[]).filter(s=>s.id!==id);else inscriptionsData=(inscriptionsData||[]).filter(i=>i.id!==id);}}catch(e){errors++;console.error('Suppression doublon',source,id,e);}}renderEnrolledStudents();await analyzeSecretaryStudentDuplicates();showNotification(ok+' enregistrement(s) placé(s) dans la Corbeille.'+(errors?' '+errors+' erreur(s).':''),errors?'warning':'success');}
+      async function deleteSelectedSecretaryDuplicates(){const keys=[...secretaryDuplicateState.selected];if(!keys.length){showNotification('Sélectionnez au moins un doublon à effacer.','warning');return;}const removesEveryRecord=secretaryDuplicateState.groups.some(group=>group.records.length>0&&group.records.every(r=>secretaryDuplicateState.selected.has(r.source+'|'+r.id)));if(removesEveryRecord){showNotification('Action bloquée : gardez au moins une fiche dans chaque groupe de doublons.','danger');return;}const labels=keys.map(k=>secretaryDuplicateState.records.find(r=>r.source+'|'+r.id===k)?.name).filter(Boolean);if(!confirm('Effacer '+keys.length+' enregistrement(s) sélectionné(s) ?\n\nIls seront déplacés dans la Corbeille et pourront être restaurés.\n\nVérifiez que vous avez conservé au moins un enregistrement de chaque groupe.'))return;let ok=0,errors=0;for(const key of keys){const [source,...idParts]=key.split('|'),id=idParts.join('|');try{const r=secretaryDuplicateState.records.find(x=>x.source===source&&x.id===id);if(!r)continue;const moved=await moveToSecretaryTrash(source,id,{source:'secretary-duplicates',reason:'Doublon d’élève / inscription sélectionné dans Secretary',label:r.name||id});if(moved){ok++;secretaryDuplicateState.selected.delete(key);if(source==='students')studentsData=(studentsData||[]).filter(s=>s.id!==id);else inscriptionsData=(inscriptionsData||[]).filter(i=>i.id!==id);}}catch(e){errors++;console.error('Suppression doublon',source,id,e);}}renderEnrolledStudents();await analyzeSecretaryStudentDuplicates();showNotification(ok+' enregistrement(s) placé(s) dans la Corbeille.'+(errors?' '+errors+' erreur(s).':''),errors?'warning':'success');}
       async function exportSecretaryDuplicatesExcel(){if(typeof XLSX==='undefined'){showNotification('La bibliothèque Excel n’est pas disponible.','danger');return;}if(!secretaryDuplicateState.records.length)await analyzeSecretaryStudentDuplicates();const records=secretaryDuplicateState.records;if(!records.length){showNotification('Aucun doublon à exporter.','info');return;}const rows=records.map((r,i)=>{const family=getSecretaryFamilyData(r.raw||{},r.source==='inscriptions-scolaires'?(r.raw||{}):null);return {Groupe:'G'+(secretaryDuplicateState.groups.findIndex(g=>g.records.some(x=>x.source===r.source&&x.id===r.id))+1),Nom:r.name||'',Source:r.sourceLabel||r.source,Branche:secretaryBranchLabel(r.branch),Classe:r.class||'','Chef de famille (Papa/Maman)':family.chef||r.parent||'','Téléphone chef':family.chefPhone||r.phone||'','Conjoint(e) / autre parent':family.conjoint||'','Téléphone conjoint(e)':family.conjointPhone||'',Date_de_naissance:r.dob||'',Année:secretaryDuplicateYear(r.year),Détection:(secretaryDuplicateState.groups.find(g=>g.records.some(x=>x.source===r.source&&x.id===r.id))?.reasons||[]).join(' | ')};});const summary=secretaryDuplicateState.groups.map((g,i)=>({Groupe:'G'+(i+1),Nom:g.records[0]?.name||'',Nombre:g.records.length,Source:g.records[0]?.sourceLabel||'',Branche:secretaryBranchLabel(g.records[0]?.branch||''),Classe:g.records[0]?.class||'',Année:secretaryDuplicateYear(g.records[0]?.year),Détection:g.reasons.join(' | '),Conserver_suggéré:'—'}));const wb=XLSX.utils.book_new();const ws=XLSX.utils.json_to_sheet(rows);const sw=XLSX.utils.json_to_sheet(summary);ws['!cols']=[{wch:9},{wch:32},{wch:18},{wch:16},{wch:13},{wch:26},{wch:16},{wch:16},{wch:13},{wch:28},{wch:24},{wch:38}];sw['!cols']=[{wch:9},{wch:32},{wch:12},{wch:18},{wch:16},{wch:13},{wch:13},{wch:38},{wch:30}];XLSX.utils.book_append_sheet(wb,ws,'Doublons');XLSX.utils.book_append_sheet(wb,sw,'Groupes');const year=document.getElementById('secretaryDuplicateYearFilter')?.value||getActiveSecretarySchoolYear();const stamp=new Date().toISOString().slice(0,10);XLSX.writeFile(wb,'Doublons_Eleves_'+year+'_'+stamp+'.xlsx');showNotification(records.length+' enregistrement(s) exporté(s) vers Excel.','success');}
 
       async function exportSecretaryEnrolledStudentsExcel(){
@@ -8151,10 +10325,6 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         try{const i=inscriptionsData.find(x=>x.id===id),st=findStudentForInscription(i),data={branche:b,branch:b,classe:c,class:c,anneeAcademique:y,academicYear:y,assignedAt:new Date().toISOString(),assignedBy:currentUser?.email||'Secr?tariat'};await database.ref(`inscriptions-scolaires/${id}`).update(data);if(st?.id)await database.ref(`students/${st.id}`).update({branch:b,class:c,classes:c,academicYear:y,anneeAcademique:y,updatedAt:new Date().toISOString()});showNotification(`\u00c9l\u00e8ve affect\u00e9 ? ${c} ? ${b} ? ${y}`,'success');bootstrap.Modal.getInstance(document.getElementById('enrollmentAssignmentModal'))?.hide();renderEnrolledStudents();}catch(e){if(msg){msg.textContent='Erreur lors de l?affectation : '+e.message;msg.className='small mt-3 text-danger';msg.style.display='block';}}}
 
 
-      function openStudentTransferModal(studentId){const st=studentsData.find(x=>x.id===studentId);if(!st){showNotification('élève introuvable.','warning');return;}document.getElementById('transferStudentId').value=studentId;document.getElementById('studentTransferStudentLabel').textContent=`${st.name||'Élève'} · ${getSecretaryStudentClass(st)||'Classe non attribuée'}`;const allowed=getSecretaryTransferBranches();const currentBranch=getSecretaryClassBranch(st);const branchEl=document.getElementById('transferBranch');branchEl.innerHTML=allowed.map(b=>`<option value="${b}">${secretaryBranchLabel(b)}</option>`).join('');branchEl.value=allowed.includes(currentBranch)?currentBranch:(allowed[0]||'');populateTransferClassSelect(getSecretaryStudentClass(st));document.getElementById('transferAcademicYear').innerHTML=getSecretaryYearOptions(st.academicYear||st.anneeAcademique||'');document.getElementById('transferReason').value='';new bootstrap.Modal(document.getElementById('studentTransferModal')).show();}
-      function populateTransferClassSelect(current=''){const e=document.getElementById('transferClass');if(e)e.innerHTML=getSecretaryClassOptions(document.getElementById('transferBranch')?.value||'',current);}
-      async function confirmStudentTransfer(){const id=document.getElementById('transferStudentId')?.value,b=document.getElementById('transferBranch')?.value||'',c=document.getElementById('transferClass')?.value||'',y=document.getElementById('transferAcademicYear')?.value||'',reason=document.getElementById('transferReason')?.value.trim()||'';if(!id||!b||!c||!y){showNotification("Sélectionnez la branche, la classe et l’année académique.",'warning');return;}if(!getSecretaryTransferBranches().includes(secretaryNormalizeBranch(b))){showNotification('Branche de destination invalide.','danger');return;}const st=studentsData.find(x=>x.id===id);if(!st)return;const previous={branch:st.branch||'',class:getSecretaryStudentClass(st),academicYear:st.academicYear||st.anneeAcademique||''};try{const now=new Date().toISOString();await database.ref(`students/${id}`).update({branch:b,class:c,classes:c,academicYear:y,anneeAcademique:y,teacherId:null,updatedAt:now});const linked=inscriptionsData.filter(i=>i.studentId===id||((i.nomPrenom||'').trim().toLowerCase()===(st.name||'').trim().toLowerCase()&&(!i.dateNaissance||!st.dob||i.dateNaissance===st.dob)));for(const i of linked){const history=Array.isArray(i.transferHistory)?i.transferHistory:[];await database.ref(`inscriptions-scolaires/${i.id}`).update({studentId:id,branche:b,classe:c,anneeAcademique:y,academicYear:y,transferHistory:[...history,{from:previous,to:{branch:b,class:c,academicYear:y},reason,date:now,by:currentUser?.email||'Secrétariat'}]});}const tr=database.ref('student-transfers').push();await tr.set({studentId:id,studentName:st.name||'',from:previous,to:{branch:b,class:c,academicYear:y},reason,createdAt:now,createdBy:currentUser?.email||'Secrétariat'});bootstrap.Modal.getInstance(document.getElementById('studentTransferModal'))?.hide();showNotification(`${st.name||'Élève'} transféré vers ${c} · ${b}`,'success');if(selectedClassName)loadStudentsForClass(selectedClassName,selectedClassBranch);renderEnrolledStudents();}catch(e){console.error(e);showNotification('Échec du transfert : '+e.message,'danger');}}
-
       function generateAcademicYearOptions(currentYear) {
         const year = new Date().getFullYear();
         let options = '';
@@ -8210,23 +10380,44 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
       function populateImportClassSelect() {
         const classSelect = document.getElementById('importClassSelect');
         if (!classSelect) return;
-        
-        // Réinitialiser les options
-        let options = '<option value="">-- Aucune classe (à assigner manuellement) --</option>';
-        
-        // Ajouter les classes définies
-        if (classesData && classesData.length > 0) {
-          classesData.forEach(c => {
-            options += `<option value="${c.name}">${c.name} ${c.level ? '(' + c.level + ')' : ''}</option>`;
-          });
-        }
-        
+        const branchSelect = document.getElementById('importBranchSelect');
+        const selectedBranch = secretaryNormalizeBranch(branchSelect?.value || '');
+        const previousValue = classSelect.value;
+        const sourceClasses = Array.isArray(classesData) ? classesData : [];
+        const branchClasses = selectedBranch ? sourceClasses.filter(c => {
+          const classBranch = secretaryNormalizeBranch(c.branch || c.branche || c.branchName || c.schoolBranch || c.school_branch || '');
+          return classBranch !== '' && classBranch === selectedBranch;
+        }) : [];
+        let options = selectedBranch
+          ? '<option value="">-- Aucune classe (à assigner manuellement) --</option>'
+          : '<option value="">-- Choisissez d’abord une branche --</option>';
+        branchClasses.slice().sort((a, b) =>
+          String(a.name || a.className || a.class || a.classe || a.id || '').localeCompare(
+            String(b.name || b.className || b.class || b.classe || b.id || ''), 'fr'
+          )
+        ).forEach(c => {
+          const name = String(c.name || c.className || c.class || c.classe || c.id || '').trim();
+          if (!name) return;
+          const value = name.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          const label = (name + (c.level ? ' (' + c.level + ')' : '')).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          options += '<option value="' + value + '">' + label + '</option>';
+        });
         classSelect.innerHTML = options;
+        classSelect.disabled = !selectedBranch || branchClasses.length === 0;
+        if (previousValue && branchClasses.some(c =>
+          normalizeImportedStudentValue(c.name || c.className || c.class || c.classe || c.id) === normalizeImportedStudentValue(previousValue)
+        )) classSelect.value = previousValue;
+        if (selectedBranch && branchClasses.length === 0) {
+          classSelect.options[0].textContent = '-- Aucune classe enregistrée pour cette branche --';
+        }
         classSelect.onchange = function() {
           const confirmButton = document.getElementById('confirmImportBtn');
           if (confirmButton) confirmButton.disabled = true;
           const summary = document.getElementById('importAnalysisSummary');
-          if (summary && importedStudentsData.length) { summary.className = 'alert alert-info py-2 small'; summary.textContent = 'Classe modifiée : cliquez sur « Analyser » pour actualiser le contrôle complet.'; }
+          if (summary && importedStudentsData.length) {
+            summary.className = 'alert alert-info py-2 small';
+            summary.textContent = 'Classe modifiée : cliquez sur « Analyser » pour actualiser le contrôle complet.';
+          }
           const report = document.getElementById('importFullAuditReport');
           if (report) report.innerHTML = '';
         };
@@ -8255,6 +10446,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           document.getElementById('importFileInfo').textContent = 'Aucun fichier sélectionné';
           document.getElementById('importPreviewContainer').style.display = 'none';
           document.getElementById('confirmImportBtn').disabled = true;
+          ['analyzeImportBtnTop', 'analyzeImportBtn'].forEach(id => { const btn = document.getElementById(id); if (btn) btn.disabled = true; });
           return;
         }
 
@@ -8278,6 +10470,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
             document.getElementById('importFileInfo').textContent = result.message;
             document.getElementById('importPreviewContainer').style.display = 'none';
             document.getElementById('confirmImportBtn').disabled = true;
+            ['analyzeImportBtnTop', 'analyzeImportBtn'].forEach(id => { const btn = document.getElementById(id); if (btn) btn.disabled = true; });
             return;
           }
 
@@ -8301,7 +10494,11 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           displayImportPreview(filteredImportedStudents);
           
           // Message d'information
-          let infoMsg = `<strong>${importedStudentsData.length}</strong> élève(s) à importer`;
+          let infoMsg = `<strong>${importedStudentsData.length}</strong> élève(s) analysé(s)`;
+          // Les correspondances avec les élèves déjà enregistrés sont calculées à l'étape « Analyser ».
+          // Ne pas appeler findImportStudentMatch ici : cette fonction n'existe pas dans ce module.
+          const repeatedNames = importedStudentsData.filter((item,index,all) => all.some((other,otherIndex) => otherIndex < index && importNameSimilarity(item.name, other.name) >= 0.8)).length;
+          if (repeatedNames > 0) infoMsg += `<br><small class="text-warning">⚠️ ${repeatedNames} nom(s) ressemblant(s) à d'autres lignes du fichier. Vérifiez les classes et dates de naissance avant de confirmer.</small>`;
           if (result.invalidRows && result.invalidRows.length > 0) {
             infoMsg += `<br><small class="text-warning">⚠️ ${result.invalidRows.length} ligne(s) ignorée(s) (données manquantes ou invalides)</small>`;
           }
@@ -8323,9 +10520,8 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
 
           document.getElementById('importPreviewContainer').style.display = 'block';
           document.getElementById('confirmImportBtn').disabled = true;
-          // Aucun rapprochement automatique : l'utilisateur lance l'analyse avec le bouton « Analyser ».
-          const analyzeButton = document.getElementById('analyzeImportBtn');
-          if (analyzeButton) analyzeButton.disabled = false;
+          // Les boutons sont visibles et activés dès qu'un fichier a été lu avec succès.
+          ['analyzeImportBtnTop', 'analyzeImportBtn'].forEach(id => { const btn = document.getElementById(id); if (btn) btn.disabled = false; });
           const summary = document.getElementById('importAnalysisSummary');
           if (summary) { summary.className = 'alert alert-info py-2 small'; summary.textContent = 'Fichier lu. Cliquez sur « Analyser » pour contrôler les correspondances, les classes et les enseignants.'; }
           const report = document.getElementById('importFullAuditReport');
@@ -8336,36 +10532,163 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           console.error('Erreur lors du traitement du fichier:', error);
           document.getElementById('importFileInfo').textContent = 'Erreur: ' + error.message;
           document.getElementById('importPreviewContainer').style.display = 'none';
+          document.getElementById('confirmImportBtn').disabled = true;
+          ['analyzeImportBtnTop', 'analyzeImportBtn'].forEach(id => { const btn = document.getElementById(id); if (btn) btn.disabled = true; });
         }
       }
 
       function normalizeImportedStudentValue(value) {
-        return String(value == null ? '' : value).normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        return String(value == null ? '' : value).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
       }
 
-      function getImportedStudentMatch(student, existingStudents, selectedBranch) {
-        const name = normalizeImportedStudentValue(student.name);
-        const phone = normalizeImportedStudentValue(student.phone);
-        const parent = normalizeImportedStudentValue(student.parent);
-        const dob = normalizeImportedStudentValue(student.dob);
-        const branch = normalizeImportedStudentValue(selectedBranch);
-        let possible = null;
-        if (!name) return null;
-        for (const existing of existingStudents) {
-          const oldBranch = normalizeImportedStudentValue(existing.branch || existing.branche);
-          if (branch && oldBranch && oldBranch !== branch) continue;
-          const oldName = normalizeImportedStudentValue(existing.name || existing.fullName || existing.nom);
-          const oldPhone = normalizeImportedStudentValue(existing.phone || existing.telephone || existing.parentPhone);
-          const oldParent = normalizeImportedStudentValue(existing.parent || existing.parentName || existing.nomParent);
-          const oldDob = normalizeImportedStudentValue(existing.dob || existing.birthDate || existing.dateNaissance);
-          if (name === oldName) {
-            if ((phone && phone === oldPhone) || (parent && parent === oldParent) || (dob && dob === oldDob) || (!phone && !parent && !dob)) return existing;
-            if (!possible) possible = existing;
-          } else if (phone && oldPhone && phone === oldPhone && (!parent || !oldParent || parent === oldParent)) {
-            if (!possible) possible = existing;
+      function secretaryImportNameSimilarity(a, b) {
+        const left = normalizeImportedStudentValue(a);
+        const right = normalizeImportedStudentValue(b);
+        if (!left || !right) return 0;
+        if (left === right) return 1;
+        const tokens = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+        const lt = tokens(a), rt = tokens(b);
+        const rightSet = new Set(rt);
+        const common = lt.filter(t => rightSet.has(t)).length;
+        const tokenScore = (lt.length + rt.length) ? (2 * common / (lt.length + rt.length)) : 0;
+        let previous = Array.from({length: left.length + 1}, (_, i) => i);
+        for (let j = 1; j <= right.length; j++) {
+          const current = [j];
+          for (let i = 1; i <= left.length; i++) {
+            current[i] = Math.min(current[i - 1] + 1, previous[i] + 1, previous[i - 1] + (left[i - 1] === right[j - 1] ? 0 : 1));
           }
+          previous = current;
         }
-        return possible;
+        const editScore = 1 - previous[left.length] / Math.max(left.length, right.length, 1);
+        return Math.max(editScore, tokenScore);
+      }
+
+      function getImportedStudentMatch(student, existingStudents, selectedBranch, selectedClass) {
+        const name = String(student.name || student.fullName || student.nomPrenom || '').trim();
+        const phone = normalizeImportedStudentValue(student.phone || student.telephone || student.parentPhone || '');
+        const parent = normalizeImportedStudentValue(student.parent || student.parentName || student.nomParent || student.chefNomPrenom || '');
+        const dob = normalizeImportedStudentValue(student.dob || student.birthDate || student.dateNaissance || '');
+        const branch = typeof secretaryNormalizeBranch === 'function' ? secretaryNormalizeBranch(selectedBranch) : normalizeImportedStudentValue(selectedBranch);
+        const wantedClass = normalizeImportedStudentValue(selectedClass || student.classes || student.class || student.classe || '');
+        if (!normalizeImportedStudentValue(name)) return null;
+        let best = null;
+        for (const existing of existingStudents || []) {
+          const oldBranchValue = existing.branch || existing.branche || existing.branchName || existing.schoolBranch || '';
+          const oldBranch = typeof secretaryNormalizeBranch === 'function' ? secretaryNormalizeBranch(oldBranchValue) : normalizeImportedStudentValue(oldBranchValue);
+          if (branch && oldBranch && oldBranch !== branch) continue;
+          const oldName = existing.name || existing.fullName || existing.nomPrenom || existing.nom || existing.studentName || '';
+          const similarity = secretaryImportNameSimilarity(name, oldName);
+          const oldPhone = normalizeImportedStudentValue(existing.phone || existing.telephone || existing.parentPhone || existing.chefTelephone || '');
+          const oldParent = normalizeImportedStudentValue(existing.parent || existing.parentName || existing.nomParent || existing.chefNomPrenom || '');
+          const oldDob = normalizeImportedStudentValue(existing.dob || existing.birthDate || existing.dateNaissance || '');
+          const oldClassValue = existing.class || existing.classe || existing.classes || existing.className || existing.classeDemandee || existing.niveauPrimaire || existing.niveauMaternelle || '';
+          const oldClass = normalizeImportedStudentValue(Array.isArray(oldClassValue) ? oldClassValue.join(' ') : oldClassValue);
+          const samePhone = !!phone && !!oldPhone && phone === oldPhone;
+          const sameParent = !!parent && !!oldParent && parent === oldParent;
+          const sameDob = !!dob && !!oldDob && dob === oldDob;
+          const sameClass = !!wantedClass && !!oldClass && (wantedClass === oldClass || wantedClass.includes(oldClass) || oldClass.includes(wantedClass));
+          let score = 0;
+          if (similarity === 1) score += 58;
+          else if (similarity >= 0.90) score += 52;
+          else if (similarity >= 0.78) score += 42;
+          else if (similarity >= 0.65) score += 30;
+          else if (similarity >= 0.55) score += 18;
+          if (samePhone) score += 22;
+          if (sameParent) score += 14;
+          if (sameDob) score += 14;
+          if (sameClass) score += 20;
+          if (branch && oldBranch && branch === oldBranch) score += 8;
+          if (wantedClass && oldClass && !sameClass) score -= 8;
+          if (similarity < 0.55 && !samePhone) continue;
+          if (score < 35) continue;
+          const candidate = {...existing, _matchScore:score, _matchSimilarity:Math.round(similarity * 100), _matchExactName:similarity === 1, _matchSameClass:sameClass, _matchClassName:Array.isArray(oldClassValue) ? oldClassValue.join(', ') : String(oldClassValue || ''), _matchSource:existing._matchSource || 'students'};
+          if (!best || candidate._matchScore > best._matchScore) best = candidate;
+        }
+        return best;
+      }
+
+      // Recherche toutes les fiches plausibles, pas seulement la première portant un nom proche.
+      // Les candidats sont classés selon plusieurs champs : nom, identifiant, téléphone,
+      // parent/tuteur, date de naissance, classe, branche, année, courriel et sexe.
+      function getImportedStudentMatches(student, records, selectedBranch, selectedClass, selectedYear) {
+        const norm = normalizeImportedStudentValue;
+        const name = String(student.name || student.fullName || student.nomPrenom || student.nom || '').trim();
+        const phone = norm(student.phone || student.telephone || student.parentPhone || student.chefTelephone || '');
+        const parent = norm(student.parent || student.parentName || student.nomParent || student.chefNomPrenom || '');
+        const dob = norm(student.dob || student.birthDate || student.dateNaissance || '');
+        const email = norm(student.email || student.parentEmail || student.chefEmail || '');
+        const gender = norm(student.gender || student.sexe || student.sex || '');
+        const code = norm(student.studentCode || student.codeEleve || student.matricule || student.registrationCode || student.admissionNumber || '');
+        const branch = typeof secretaryNormalizeBranch === 'function' ? secretaryNormalizeBranch(selectedBranch) : norm(selectedBranch);
+        const year = normalizeSecretarySchoolYear(selectedYear || student.academicYear || student.anneeAcademique || student.schoolYear || student.year || '');
+        const wantedClassValue = selectedClass || student.classes || student.class || student.classe || '';
+        const wantedClass = norm(Array.isArray(wantedClassValue) ? wantedClassValue.join(' ') : wantedClassValue);
+        if (!norm(name)) return [];
+        const candidates = [];
+        for (const existing of records || []) {
+          const oldBranchValue = existing.branch || existing.branche || existing.branchName || existing.schoolBranch || '';
+          const oldBranch = typeof secretaryNormalizeBranch === 'function' ? secretaryNormalizeBranch(oldBranchValue) : norm(oldBranchValue);
+          const oldYear = normalizeSecretarySchoolYear(existing.academicYear || existing.anneeAcademique || existing.schoolYear || existing.year || '');
+          // Recherche globale : ne pas ignorer un élève parce qu'il est dans une autre branche/classe.
+          const sameBranch = !!branch && !!oldBranch && oldBranch === branch;
+          const differentBranch = !!branch && !!oldBranch && oldBranch !== branch;
+          const oldName = existing.name || existing.fullName || existing.nomPrenom || existing.nom || existing.studentName || '';
+          const similarity = secretaryImportNameSimilarity(name, oldName);
+          const oldPhone = norm(existing.phone || existing.telephone || existing.parentPhone || existing.chefTelephone || '');
+          const oldParent = norm(existing.parent || existing.parentName || existing.nomParent || existing.chefNomPrenom || '');
+          const oldDob = norm(existing.dob || existing.birthDate || existing.dateNaissance || '');
+          const oldEmail = norm(existing.email || existing.parentEmail || existing.chefEmail || '');
+          const oldGender = norm(existing.gender || existing.sexe || existing.sex || '');
+          const oldCode = norm(existing.studentCode || existing.codeEleve || existing.matricule || existing.registrationCode || existing.admissionNumber || '');
+          const oldClassValue = existing.class || existing.classe || existing.classes || existing.className || existing.classeDemandee || existing.niveauPrimaire || existing.niveauMaternelle || '';
+          const oldClassText = Array.isArray(oldClassValue) ? oldClassValue.join(', ') : String(oldClassValue || '');
+          const oldClass = norm(oldClassText);
+          const samePhone = !!phone && !!oldPhone && phone === oldPhone;
+          const sameParent = !!parent && !!oldParent && parent === oldParent;
+          const sameDob = !!dob && !!oldDob && dob === oldDob;
+          const sameEmail = !!email && !!oldEmail && email === oldEmail;
+          const sameCode = !!code && !!oldCode && code === oldCode;
+          const sameGender = !!gender && !!oldGender && gender === oldGender;
+          const sameYear = !!year && !!oldYear && year === oldYear;
+          const sameClass = !!wantedClass && !!oldClass && (wantedClass === oldClass || wantedClass.includes(oldClass) || oldClass.includes(wantedClass));
+          let score = 0;
+          if (similarity === 1) score += 58;
+          else if (similarity >= 0.90) score += 52;
+          else if (similarity >= 0.78) score += 42;
+          else if (similarity >= 0.65) score += 30;
+          else if (similarity >= 0.55) score += 18;
+          if (sameCode) score += 35;
+          if (samePhone) score += 22;
+          if (sameParent) score += 14;
+          if (sameDob) score += 14;
+          if (sameEmail) score += 12;
+          if (sameClass) score += 20;
+          if (sameGender) score += 2;
+          if (sameBranch) score += 8;
+          if (differentBranch) score -= 12;
+          if (year && oldYear && sameYear) score += 4;
+          if (year && oldYear && !sameYear) score -= 4;
+          if (wantedClass && oldClass && !sameClass) score -= 8;
+          if (phone && oldPhone && !samePhone) score -= 8;
+          if (parent && oldParent && !sameParent) score -= 6;
+          if (dob && oldDob && !sameDob) score -= 12;
+          if (similarity < 0.55 && !samePhone && !sameCode) continue;
+          if (score < 35) continue;
+          candidates.push({
+            ...existing,
+            _matchScore: score,
+            _matchSimilarity: Math.round(similarity * 100),
+            _matchExactName: similarity === 1,
+            _matchSameClass: sameClass,
+            _matchSameBranch: sameBranch,
+            _matchDifferentBranch: differentBranch,
+            _matchClassName: oldClassText,
+            _matchSource: existing._matchSource || 'students',
+            _matchFieldAgreement: {name: similarity === 1, code: sameCode, phone: samePhone, parent: sameParent, dob: sameDob, email: sameEmail, gender: sameGender, class: sameClass, branch: sameBranch, year: sameYear}
+          });
+        }
+        candidates.sort((a, b) => b._matchScore - a._matchScore);
+        return candidates.slice(0, 5);
       }
 
       function secretaryImportAuditNormalize(value) {
@@ -8438,17 +10761,43 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           const allEnrollments = [];
           enrollmentsSnap.forEach(child => allEnrollments.push({id:child.key, ...(child.val() || {})}));
 
-          let exact = 0, possible = 0, newCount = 0;
+          let exact = 0, possible = 0, newCount = 0, enrollmentMatches = 0;
           importedStudentsData.forEach(student => {
-            const match = getImportedStudentMatch(student, existingStudents, branch);
-            student.matchId = match ? String(match.id) : '';
-            student.matchName = match ? (match.name || match.fullName || match.nom || 'Élève existant') : '';
-            const sameName = !!match && normalizeImportedStudentValue(match.name || match.fullName || match.nom) === normalizeImportedStudentValue(student.name);
-            student.matchType = match ? (sameName ? 'Nom concordant' : 'Correspondance possible') : '';
-            student.importAction = match ? (student._actionChosen ? student.importAction : 'update') : 'add';
-            if (match && sameName) exact++; else if (match) possible++; else newCount++;
+            const wantedClass = document.getElementById('importClassSelect')?.value || student.classes || student.class || student.classe || '';
+            const matches = getImportedStudentMatches(student, existingStudents, branch, wantedClass, year);
+            const enrollmentCandidates = getImportedStudentMatches(student, allEnrollments, branch, wantedClass, year);
+            const match = matches[0] || null;
+            const enrollmentMatch = enrollmentCandidates[0] || null;
+            student.matchCandidates = matches;
+            student.enrollmentCandidates = enrollmentCandidates;
+            student.matchId = match ? String(match.id || '') : '';
+            student.matchName = match ? (match.name || match.fullName || match.nomPrenom || match.nom || 'Élève existant') : '';
+            student.matchClass = match ? (match._matchClassName || '') : '';
+            student.matchScore = match ? Math.min(100, match._matchScore) : 0;
+            student.matchSimilarity = match ? match._matchSimilarity : 0;
+            student.matchType = match ? (match._matchExactName ? 'Nom exact' : 'Nom similaire') + (match._matchSameClass ? ' · classe identique' : (student.matchClass ? ' · classe différente' : '')) + ' · confiance ' + student.matchScore + '%' : '';
+            student.enrollmentMatch = enrollmentMatch ? {
+              id: String(enrollmentMatch.id || ''),
+              name: enrollmentMatch.name || enrollmentMatch.nomPrenom || enrollmentMatch.nom || enrollmentMatch.fullName || 'Inscription existante',
+              className: enrollmentMatch.classe || enrollmentMatch.class || enrollmentMatch.classes || enrollmentMatch.classeDemandee || '',
+              parent: enrollmentMatch.parent || enrollmentMatch.parentName || enrollmentMatch.nomParent || enrollmentMatch.chefNomPrenom || '',
+              phone: enrollmentMatch.phone || enrollmentMatch.telephone || enrollmentMatch.parentPhone || enrollmentMatch.chefTelephone || '',
+              dob: enrollmentMatch.dob || enrollmentMatch.birthDate || enrollmentMatch.dateNaissance || '',
+              branch: enrollmentMatch.branch || enrollmentMatch.branche || enrollmentMatch.branchName || '',
+              year: enrollmentMatch.academicYear || enrollmentMatch.anneeAcademique || enrollmentMatch.schoolYear || enrollmentMatch.year || '',
+              score: Math.min(100, enrollmentMatch._matchScore)
+            } : null;
+            const nextScore = matches[1] ? matches[1]._matchScore : 0;
+            const matchEvidence = match && match._matchFieldAgreement || {};
+            const hasIndependentIdentityEvidence = !!match && (matchEvidence.code || matchEvidence.phone || (match._matchExactName && (matchEvidence.parent || matchEvidence.dob) && match._matchSameClass));
+            const unambiguousStrongMatch = !!match && !match._matchDifferentBranch && hasIndependentIdentityEvidence && match._matchScore >= 65 && (!nextScore || match._matchScore - nextScore >= 12);
+            if (!match && enrollmentMatch) enrollmentMatches++;
+            student.importAction = student._actionChosen ? student.importAction : (unambiguousStrongMatch ? 'update' : (match || enrollmentMatch ? 'skip' : 'add'));
+            if (match && match._matchExactName) exact++;
+            else if (match) possible++;
+            else if (!enrollmentMatch) newCount++;
           });
-          displayImportPreview(importedStudentsData.slice(0, 50));
+          displayImportPreview(importedStudentsData);
 
           const branchKey = secretaryImportAuditNormalize(branch);
           const yearKey = normalizeSecretarySchoolYear(year || '');
@@ -8464,7 +10813,8 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           const seen = new Set();
           const addRecord = (record, source) => {
             const name = secretaryImportStudentName(record);
-            const id = String(record.id || record.studentId || record.code || '');
+            const linkedStudentId = String(record.studentId || record.student_id || record.eleveId || record.studentKey || record.idEleve || '');
+            const id = source === 'Inscription' && linkedStudentId ? linkedStudentId : String(record.id || linkedStudentId || record.code || '');
             const key = id ? 'id:'+id : 'name:'+secretaryImportAuditNormalize(name);
             if (!name && !id) return;
             if (seen.has(key)) {
@@ -8476,10 +10826,14 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           };
           scopeStudents.forEach(s => addRecord(s, 'Fiche élève'));
           scopeEnrollments.forEach(s => addRecord(s, 'Inscription'));
-          const importedNames = new Set(importedStudentsData.map(s => secretaryImportAuditNormalize(s.name)).filter(Boolean));
-          const absentFromFile = allRecords.filter(s => {
-            const name = secretaryImportAuditNormalize(secretaryImportStudentName(s));
-            return name && !importedNames.has(name);
+          const selectedImportClassForAudit = document.getElementById('importClassSelect')?.value || '';
+          const absentFromFile = allRecords.filter(systemRecord => {
+            const name = secretaryImportStudentName(systemRecord);
+            if (!name) return false;
+            // Une différence mineure d'orthographe ne doit pas créer un faux élève « absent ».
+            return !importedStudentsData.some(imported =>
+              getImportedStudentMatches(imported, [systemRecord], branch, selectedImportClassForAudit, year)[0]
+            );
           });
           const validClasses = allClasses.filter(c => {
             const cy = normalizeSecretarySchoolYear(c.academicYear || c.anneeAcademique || c.schoolYear || c.year || '');
@@ -8541,7 +10895,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           const issues = absentFromFile.length + classIssues.length + missingTeachers.length;
           if (summary) {
             summary.className = 'alert ' + (possible || issues ? 'alert-warning' : 'alert-success') + ' py-2 small';
-            summary.textContent = importedStudentsData.length + ' élève(s) importé(s) analysé(s) — ' + exact + ' correspondance(s) exacte(s), ' + possible + ' correspondance(s) possible(s), ' + newCount + ' nouvel/nouveaux élève(s). Contrôle système : ' + allRecords.length + ' enregistrement(s), ' + absentFromFile.length + ' absent(s) du fichier, ' + classIssues.length + ' problème(s) de classe, ' + missingTeachers.length + ' sans enseignant.';
+            summary.textContent = importedStudentsData.length + ' élève(s) du fichier analysé(s) intégralement — ' + exact + ' nom(s) exact(s), ' + possible + ' correspondance(s) probable(s) par nom/classe/parent/téléphone/date de naissance, ' + newCount + ' nouveau/nouveaux élève(s), ' + enrollmentMatches + ' inscription(s) correspondante(s) sans fiche élève liée. Contrôle système : ' + allRecords.length + ' enregistrement(s), ' + absentFromFile.length + ' absent(s) du fichier, ' + classIssues.length + ' problème(s) de classe, ' + missingTeachers.length + ' sans enseignant. Vérifiez la correspondance avant de choisir une action pour chaque ligne.';
           }
           if (confirmButton) confirmButton.disabled = false;
         } catch (error) {
@@ -8553,43 +10907,102 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         }
       }
 
+      function secretaryImportSystemRecordCard(record, index, sourceLabel) {
+        const esc = value => String(value == null || value === '' ? '—' : value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+        const name = secretaryImportStudentName(record) || 'Nom non renseigné';
+        const classValue = record._matchClassName || secretaryImportStudentClasses(record).join(', ') || record.classeDemandee || '';
+        const parent = record.parent || record.parentName || record.nomParent || record.chefNomPrenom || '';
+        const phone = record.phone || record.telephone || record.parentPhone || record.chefTelephone || '';
+        const dob = record.dob || record.birthDate || record.dateNaissance || '';
+        const gender = record.gender || record.sexe || record.sex || '';
+        const branch = secretaryImportBranch(record);
+        const year = record.academicYear || record.anneeAcademique || record.schoolYear || record.year || '';
+        const email = record.email || record.parentEmail || record.chefEmail || '';
+        const code = record.studentCode || record.codeEleve || record.matricule || record.registrationCode || record.admissionNumber || '';
+        const agreement = record._matchFieldAgreement || {};
+        const checks = [
+          ['Nom', agreement.name], ['Classe', agreement.class], ['Parent', agreement.parent],
+          ['Téléphone', agreement.phone], ['Naissance', agreement.dob], ['Courriel', agreement.email],
+          ['Code', agreement.code], ['Sexe', agreement.gender], ['Branche', agreement.branch], ['Année', agreement.year]
+        ].filter(item => item[1] !== undefined).map(item => '<span class="badge '+(item[1] ? 'bg-success' : 'bg-secondary')+' me-1 mb-1">'+esc(item[0])+': '+(item[1] ? 'OK' : 'différent/non confirmé')+'</span>').join('');
+        return '<div class="border rounded p-2 mb-2 bg-light" style="min-width:270px">' +
+          '<div class="d-flex justify-content-between align-items-start gap-2"><strong>' + esc(index === 0 ? 'Meilleure correspondance' : 'Autre correspondance '+(index+1)) + ': ' + esc(name) + '</strong><span class="badge '+(Number(record._matchScore || 0) >= 75 ? 'bg-success' : 'bg-warning text-dark')+'">'+esc(Math.min(100, Number(record._matchScore || 0)))+'%</span></div>' +
+          '<div class="small text-muted mb-1">Source : '+esc(sourceLabel || record._matchSource || 'Système')+' · ID : '+esc(record.id || record.studentId || record.code || 'non disponible')+'</div>' +
+          '<div class="small">Classe : <strong>'+esc(classValue)+'</strong> · Parent/tuteur : <strong>'+esc(parent)+'</strong><br>Téléphone : <strong>'+esc(phone)+'</strong> · Naissance : <strong>'+esc(dob)+'</strong><br>Sexe : <strong>'+esc(gender)+'</strong> · Branche : <strong>'+esc(branch)+'</strong><br>Année : <strong>'+esc(year)+'</strong> · Courriel : <strong>'+esc(email)+'</strong> · Code : <strong>'+esc(code)+'</strong></div>' +
+          (checks ? '<div class="mt-2">'+checks+'</div>' : '') +
+          '</div>';
+      }
+
       function displayImportPreview(data) {
         const tableBody = document.getElementById('importPreviewTable');
+        if (!tableBody) return;
+        const esc = value => String(value == null || value === '' ? '—' : value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+        const val = (obj, keys) => { for (const key of keys) if (obj && obj[key] != null && String(obj[key]).trim() !== '') return obj[key]; return ''; };
+        const badge = (label, ok) => '<span class="badge rounded-pill '+(ok ? 'text-bg-success' : 'text-bg-light border text-secondary')+' me-1 mb-1">'+esc(label)+'</span>';
+        const field = (label, value) => '<div class="small mb-1"><span class="text-secondary">'+esc(label)+'</span><div class="fw-semibold text-break">'+esc(value || '—')+'</div></div>';
         tableBody.innerHTML = '';
-        const esc = value => String(value == null ? '' : value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
         data.forEach(student => {
           const row = document.createElement('tr');
-          const matchText = student.matchId ? student.matchName + ' — ' + student.matchType + ' (ID: ' + student.matchId + ')' : 'Aucune fiche correspondante';
-          const action = student.importAction || (student.matchId ? 'update' : 'add');
-          row.innerHTML = `
-            <td><small>${student.index}</small></td><td><small>${esc(student.name)}</small></td>
-            <td><small>${esc(student.classes)}</small></td><td><small>${esc(student.parent || '-')}</small></td>
-            <td><small>${esc(student.phone || '-')}</small></td>
-            <td><small class="${student.matchId ? 'text-warning fw-semibold' : 'text-success'}">${esc(matchText)}</small></td>
-            <td><select class="form-select form-select-sm import-student-action" data-import-index="${student.index - 1}" aria-label="Action pour ${esc(student.name)}">
-              ${student.matchId ? `
-                <option value="update" ${action === 'update' ? 'selected' : ''}>Modifier (garder les autres données)</option>
-                <option value="overwrite" ${action === 'overwrite' ? 'selected' : ''}>Écraser les champs importés</option>
-                <option value="add" ${action === 'add' ? 'selected' : ''}>Ajouter comme nouvel élève</option>
-                <option value="skip" ${action === 'skip' ? 'selected' : ''}>Ignorer</option>
-              ` : `
-                <option value="add" ${action === 'add' ? 'selected' : ''}>Ajouter comme nouvel élève</option>
-                <option value="skip" ${action === 'skip' ? 'selected' : ''}>Ignorer</option>
-              `}
-            </select></td>`;
+          const idx = Number(student.index || 1) - 1;
+          const candidates = Array.isArray(student.matchCandidates) ? student.matchCandidates : [];
+          const enrollments = Array.isArray(student.enrollmentCandidates) ? student.enrollmentCandidates : [];
+          const chosenId = String(student.matchChosenId || student.matchId || '');
+          const chosen = candidates.find(c => String(c.id || '') === chosenId) || candidates[0] || null;
+          const importedName = val(student, ['name','fullName','nomPrenom','nom']);
+          const importedClass = val(student, ['classes','class','classe']) || document.getElementById('importClassSelect')?.value || '';
+          const importedParent = val(student, ['parent','parentName','nomParent','chefNomPrenom']);
+          const importedPhone = val(student, ['phone','telephone','parentPhone','chefTelephone']);
+          const importedDob = val(student, ['dob','birthDate','dateNaissance']);
+          const importedCode = val(student, ['studentCode','codeEleve','matricule','registrationCode','admissionNumber']);
+          const importedEmail = val(student, ['email','parentEmail','chefEmail']);
+          const importedGender = val(student, ['gender','sexe','sex']);
+          const oldName = chosen ? secretaryImportStudentName(chosen) : '';
+          const oldClass = chosen ? (chosen._matchClassName || secretaryImportStudentClasses(chosen).join(', ')) : '';
+          const oldParent = chosen ? val(chosen, ['parent','parentName','nomParent','chefNomPrenom']) : '';
+          const oldPhone = chosen ? val(chosen, ['phone','telephone','parentPhone','chefTelephone']) : '';
+          const oldDob = chosen ? val(chosen, ['dob','birthDate','dateNaissance']) : '';
+          const oldCode = chosen ? val(chosen, ['studentCode','codeEleve','matricule','registrationCode','admissionNumber']) : '';
+          const oldEmail = chosen ? val(chosen, ['email','parentEmail','chefEmail']) : '';
+          const oldGender = chosen ? val(chosen, ['gender','sexe','sex']) : '';
+          const score = chosen ? Math.min(100, Number(chosen._matchScore || 0)) : 0;
+          const gap = chosen && candidates[1] ? Number(chosen._matchScore || 0) - Number(candidates[1]._matchScore || 0) : 100;
+          const agreement = chosen && chosen._matchFieldAgreement || {};
+          const identitySafe = !!chosen && !chosen._matchDifferentBranch && ((agreement.code) || (agreement.phone) || (chosen._matchExactName && (chosen._matchSameClass || agreement.parent || agreement.dob) && gap >= 8));
+          const confidence = !chosen ? 'Nouveau / introuvable' : (chosen._matchDifferentBranch ? 'Élève déjà trouvé dans une autre branche' : (identitySafe && score >= 65 ? 'Correspondance fiable' : (score >= 55 ? 'À vérifier' : 'Correspondance faible')));
+          const confidenceClass = !chosen ? 'text-bg-primary' : (identitySafe && score >= 65 ? 'text-bg-success' : 'text-bg-warning');
+          const action = student.importAction || (chosen || enrollments.length ? 'skip' : 'add');
+          const actionOptions = chosen
+            ? '<option value="skip" '+(action==='skip'?'selected':'')+'>Ne rien modifier</option><option value="update" '+(action==='update'?'selected':'')+'>Mettre à jour la fiche choisie</option><option value="overwrite" '+(action==='overwrite'?'selected':'')+'>Remplacer les champs importés</option><option value="add" '+(action==='add'?'selected':'')+'>Ajouter comme nouvel élève</option>'
+            : '<option value="add" '+(action==='add'?'selected':'')+'>Ajouter comme nouvel élève</option><option value="skip" '+(action==='skip'?'selected':'')+'>Ne rien importer</option>';
+          const candidateSelect = candidates.length > 1
+            ? '<label class="small fw-semibold d-block mt-2" for="importMatchCandidate-'+idx+'">Autre fiche possible</label><select id="importMatchCandidate-'+idx+'" class="form-select form-select-sm import-match-candidate" data-import-index="'+idx+'">'+candidates.map(c=>'<option value="'+esc(c.id||'')+'" '+(String(c.id||'')===String(chosen.id||'')?'selected':'')+'>'+esc(secretaryImportStudentName(c)+' · '+(c._matchClassName||'classe inconnue')+' · '+Math.min(100,Number(c._matchScore||0))+' pts · ID '+(c.id||'—'))+'</option>').join('')+'</select>'
+            : '';
+          const systemPanel = chosen
+            ? '<div class="p-3 rounded-3 border bg-white h-100"><div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2"><div class="fw-bold"><i class="bi bi-database-check me-1"></i>Fiche trouvée dans le système</div><span class="badge '+confidenceClass+'">'+esc(confidence)+'</span></div><div class="row g-2"><div class="col-6">'+field('Nom complet',oldName)+field('Classe actuelle',oldClass)+field('Parent / tuteur',oldParent)+field('Téléphone',oldPhone)+'</div><div class="col-6">'+field('Date de naissance',oldDob)+field('Code élève',oldCode)+field('Courriel',oldEmail)+field('Sexe',oldGender)+'</div></div><div class="d-flex align-items-center gap-2 mt-2"><div class="progress flex-grow-1" style="height:7px"><div class="progress-bar '+(identitySafe?'bg-success':'bg-warning')+'" style="width:'+score+'%"></div></div><span class="small fw-bold">'+score+' pts</span></div><div class="small text-secondary mt-1">'+(identitySafe?'Plusieurs indices concordent. Vérifiez tout de même les champs avant modification.':'La ressemblance seule ne suffit pas pour modifier automatiquement. Contrôlez les informations.')+'</div>'+candidateSelect+'</div>'
+            : (enrollments.length ? '<div class="p-3 rounded-3 border border-warning bg-white h-100"><div class="fw-bold text-warning-emphasis mb-2"><i class="bi bi-exclamation-triangle me-1"></i>Inscription similaire, fiche élève non confirmée</div>'+enrollments.slice(0,2).map(e=>'<div class="small border-top py-2"><strong>'+esc(secretaryImportStudentName(e))+'</strong> · '+esc(secretaryImportStudentClasses(e).join(', ')||e.classe||e.class||'classe inconnue')+' · '+Math.min(100,Number(e._matchScore||0))+' pts</div>').join('')+'<div class="small text-secondary">Vérifiez cette inscription pour éviter un doublon.</div></div>' : '<div class="p-3 rounded-3 border border-primary-subtle bg-white h-100"><div class="fw-bold text-primary mb-2"><i class="bi bi-person-plus me-1"></i>Aucune fiche fiable trouvée</div><div class="small text-secondary">Le système ne trouve pas de candidat assez proche. Vérifiez le nom, le code, le téléphone et la classe avant de créer une nouvelle fiche.</div></div>');
+          const signals = chosen ? [['Nom',agreement.name],['Classe',agreement.class],['Parent',agreement.parent],['Téléphone',agreement.phone],['Naissance',agreement.dob],['Code',agreement.code]].map(x=>badge(x[0],!!x[1])).join('') : badge('Pas de fiche candidate',false);
+          row.innerHTML = '<td colspan="7" class="p-2 p-md-3"><article class="student-import-card border rounded-4 p-3 shadow-sm"><div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3"><div class="d-flex align-items-center gap-2"><span class="badge text-bg-dark rounded-pill">#'+esc(student.index || '')+'</span><div><div class="fw-bold">'+esc(importedName||'Nom manquant')+'</div><div class="small text-secondary">Comparaison import ↔ base scolaire</div></div></div><span class="badge '+confidenceClass+'">'+esc(confidence)+'</span></div><div class="row g-3"><div class="col-12 col-xl-6"><div class="p-3 rounded-3 border bg-body-tertiary h-100"><div class="fw-bold mb-2"><i class="bi bi-file-earmark-spreadsheet me-1"></i>Données du fichier importé</div><div class="row g-2"><div class="col-6">'+field('Nom complet',importedName)+field('Classe demandée',importedClass)+field('Parent / tuteur',importedParent)+field('Téléphone',importedPhone)+'</div><div class="col-6">'+field('Date de naissance',importedDob)+field('Code élève',importedCode)+field('Courriel',importedEmail)+field('Sexe',importedGender)+'</div></div></div></div><div class="col-12 col-xl-6">'+systemPanel+'</div></div><div class="mt-3"><div class="small fw-semibold mb-1">Indices de comparaison</div>'+signals+'</div><div class="d-flex flex-wrap align-items-end justify-content-between gap-3 mt-3 pt-3 border-top"><div class="flex-grow-1" style="min-width:220px"><label class="form-label small fw-bold mb-1" for="import-action-'+idx+'">Action à appliquer</label><select id="import-action-'+idx+'" class="form-select form-select-sm import-student-action" data-import-index="'+idx+'">'+actionOptions+'</select></div><div class="small text-secondary" style="max-width:360px">'+(chosen?'ID système : '+esc(chosen.id||'non disponible')+' · Ne modifiez la fiche qu’après vérification.':'Vérifiez l’absence de doublon avant de choisir « Ajouter ».')+'</div></div></article></td>';
           tableBody.appendChild(row);
         });
-        if (importedStudentsData.length > 50) {
-          const more = document.createElement('tr');
-          more.innerHTML = `<td colspan="7" class="text-center"><small class="text-muted">... et ${importedStudentsData.length - 50} autres élèves (ils seront aussi analysés et traités)</small></td>`;
-          tableBody.appendChild(more);
-        }
         tableBody.querySelectorAll('.import-student-action').forEach(select => select.addEventListener('change', () => {
           const student = importedStudentsData[Number(select.dataset.importIndex)];
           if (student) { student.importAction = select.value; student._actionChosen = true; }
         }));
+        tableBody.querySelectorAll('.import-match-candidate').forEach(select => select.addEventListener('change', () => {
+          const student = importedStudentsData[Number(select.dataset.importIndex)];
+          if (!student) return;
+          const chosen = (student.matchCandidates || []).find(candidate => String(candidate.id || '') === String(select.value));
+          if (!chosen) return;
+          student.matchChosenId = String(chosen.id || '');
+          student.matchId = String(chosen.id || '');
+          student.matchName = secretaryImportStudentName(chosen) || 'Élève existant';
+          student.matchClass = chosen._matchClassName || '';
+          student.matchScore = Math.min(100, Number(chosen._matchScore || 0));
+          student.matchType = (chosen._matchExactName ? 'Nom exact' : 'Nom similaire') + (chosen._matchSameClass ? ' · classe identique' : (student.matchClass ? ' · classe différente' : '')) + ' · score ' + student.matchScore;
+          if (!student._actionChosen) student.importAction = 'skip';
+          displayImportPreview(importedStudentsData);
+        }));
       }
-
       async function confirmImportStudents() {
         if (importedStudentsData.length === 0) {
           alert('Aucune donnée à importer');
@@ -8615,20 +11028,27 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           if (student) student.importAction = select.value;
         });
         const toProcess = importedStudentsData.filter(s => (s.importAction || 'add') !== 'skip').length;
-        const confirmMsg = `Traiter ${toProcess} élève(s) sur ${importedStudentsData.length} ?\\n\\nBranche : ${selectedBranch}\\nClasse par défaut : ${selectedClass || '(classe du fichier)'}\\nAnnée académique : ${selectedAcademicYear}\\n\\nLes choix Modifier/Écraser mettront à jour la fiche trouvée. Ajouter créera une nouvelle fiche.`;
+        const deleteCount = importedStudentsData.filter(s => s.importAction === 'delete' && s.matchId).length;
+        const confirmMsg = 'Traiter ' + toProcess + ' élève(s) sur ' + importedStudentsData.length + ' ?\n\nBranche : ' + selectedBranch + '\nClasse par défaut : ' + (selectedClass || '(classe du fichier)') + '\nAnnée académique : ' + selectedAcademicYear + '\n\nMettre à jour : conserve les champs non fournis. Écraser : remplace les champs importés. Ajouter : crée une nouvelle fiche. Ignorer : ne change rien. Supprimer : place la fiche existante dans la Corbeille (' + deleteCount + ' sélection(s)).';
         if (!confirm(confirmMsg)) return;
         // Garder la fenêtre ouverte pour afficher le contrôle réel après écriture.
         try {
-          let successCount = 0, addedCount = 0, updatedCount = 0, overwrittenCount = 0, skippedCount = 0, errorCount = 0;
+          let successCount = 0, addedCount = 0, updatedCount = 0, overwrittenCount = 0, skippedCount = 0, deletedCount = 0, errorCount = 0;
           for (const student of importedStudentsData) {
             try {
               const action = student.importAction || 'add';
               if (action === 'skip') { skippedCount++; continue; }
+              if (action === 'delete') {
+                if (!student.matchId) { showNotification('Aucune fiche élève à supprimer pour ' + student.name + '.', 'warning'); errorCount++; continue; }
+                const removed = await moveToSecretaryTrash('students', student.matchId, {source:'students', reason:'Doublon supprimé depuis l’importation des élèves', label:student.matchName || student.name});
+                if (removed) { deletedCount++; successCount++; } else { throw new Error('La fiche existante est introuvable pour ' + student.name); }
+                continue;
+              }
               const candidateClassName = (selectedClass || student.classes || '').toString().trim();
               let matchedClass = null;
               if (candidateClassName && candidateClassName !== 'À assigner') {
-                matchedClass = classesData.find(cl => normalizeImportedStudentValue(cl.name) === normalizeImportedStudentValue(candidateClassName));
-                if (!matchedClass) { console.warn('Classe non trouvée :', candidateClassName, student.name); errorCount++; continue; }
+                matchedClass = classesData.find(cl => normalizeImportedStudentValue(cl.name || cl.className || cl.class || cl.classe || cl.id) === normalizeImportedStudentValue(candidateClassName) && secretaryNormalizeBranch(cl.branch || cl.branche || cl.branchName || cl.schoolBranch || cl.school_branch || '') === secretaryNormalizeBranch(selectedBranch));
+                if (!matchedClass) { showNotification('La classe « ' + candidateClassName + ' » n’appartient pas à la branche sélectionnée ou n’existe pas pour cette branche. Choisissez une classe de la branche.', 'danger'); console.warn('Classe absente de la branche sélectionnée :', candidateClassName, selectedBranch, student.name); errorCount++; continue; }
               }
               const importedFields = {
                 name: student.name, branch: selectedBranch, parent: student.parent || '', phone: student.phone || '',
@@ -8717,7 +11137,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           renderEnrolledStudents();
           const audit = window.__lastSecretaryStudentImportAudit;
           const auditMessage = audit ? '\nContrôle : ' + audit.absentFromFile.length + ' absent(s) du fichier, ' + audit.classIssues.length + ' problème(s) de classe, ' + audit.missingTeachers.length + ' sans enseignant.' : '';
-          const message = `✅ Traitement terminé : ${successCount} réussite(s)\\n➕ Ajoutés : ${addedCount}\\n✏️ Modifiés : ${updatedCount}\\n♻️ Écrasés : ${overwrittenCount}\\n⏭️ Ignorés : ${skippedCount}${errorCount > 0 ? '\\n⚠️ Erreurs : ' + errorCount : ''}\\n\\n📌 Branche : ${selectedBranch}${selectedClass ? '\\nClasse : ' + selectedClass : ''}\\n📚 Année académique : ${selectedAcademicYear}`;
+          const message = `✅ Traitement terminé : ${successCount} réussite(s)\\n➕ Ajoutés : ${addedCount}\\n✏️ Modifiés : ${updatedCount}\\n♻️ Écrasés : ${overwrittenCount}\\n🗑️ Mis dans la Corbeille : ${deletedCount}\\n⏭️ Ignorés : ${skippedCount}${errorCount > 0 ? '\\n⚠️ Erreurs : ' + errorCount : ''}\\n\\n📌 Branche : ${selectedBranch}${selectedClass ? '\\nClasse : ' + selectedClass : ''}\\n📚 Année académique : ${selectedAcademicYear}`;
           showNotification(message, errorCount > 0 ? 'warning' : 'success');
           
           // Refaire l'analyse sur les données relues depuis Firebase après l'import.
@@ -9439,7 +11859,17 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
       ACTIVE_SCHOOL_YEAR_KEY = 'eden_active_school_year';
       function secretaryCurrentSchoolYear(){const now=new Date();const y=now.getFullYear();const start=now.getMonth()>=7?y:y-1;return start+'-'+(start+1);}
       function normalizeSecretarySchoolYear(v){const raw=String(v||'').trim();const m=raw.match(/(\d{4})\D+(\d{2,4})/);if(!m)return '';const a=Number(m[1]);const b=m[2].length===2?Number(String(a).slice(0,2)+m[2]):Number(m[2]);return a+'-'+b;}
-      function getActiveSecretarySchoolYear(){return normalizeSecretarySchoolYear(localStorage.getItem(ACTIVE_SCHOOL_YEAR_KEY))||secretaryCurrentSchoolYear();}
+      function nextSecretarySchoolYear(year){
+        const normalized=normalizeSecretarySchoolYear(year);
+        if(!normalized)return '';
+        const start=Number(normalized.split('-')[0])+1;
+        return start+'-'+(start+1);
+      }
+      // L'année active est une configuration d'école partagée, pas une préférence locale du navigateur.
+      // window/localStorage ne servent que de cache après lecture de schoolSettings/activeAcademicYear.
+      function getActiveSecretarySchoolYear(){
+        return normalizeSecretarySchoolYear(window.__activeSecretarySchoolYear || localStorage.getItem(ACTIVE_SCHOOL_YEAR_KEY)) || secretaryCurrentSchoolYear();
+      }
       function populateNewSchoolYearSelect(){
         const label=document.getElementById('activeSchoolYearLabel');
         const active=getActiveSecretarySchoolYear();
@@ -9451,7 +11881,29 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         for(let y=start-1;y<=start+3;y++){const v=y+'-'+(y+1);options.push('<option value="'+v+'">'+v+'</option>');}
         selects.forEach(el=>{const preferred=(Number(active.split('-')[0])+1)+'-'+(Number(active.split('-')[0])+2);el.innerHTML=options.join('');el.value=preferred;});
       }
-      async function loadActiveSecretarySchoolYear(){let active=getActiveSecretarySchoolYear();try{const snap=await database.ref('schoolSettings/activeAcademicYear').once('value');const remote=normalizeSecretarySchoolYear(snap.val());if(remote){active=remote;localStorage.setItem(ACTIVE_SCHOOL_YEAR_KEY,active);}}catch(e){console.warn('Active school year Firebase unavailable:',e);}const label=document.getElementById('activeSchoolYearLabel');if(label)label.textContent=active;return active;}
+      async function loadActiveSecretarySchoolYear() {
+        const yearRef = database.ref('schoolSettings/activeAcademicYear');
+        let active = secretaryCurrentSchoolYear();
+        try {
+          let snap = await yearRef.once('value');
+          let remote = normalizeSecretarySchoolYear(snap.val());
+          if (!remote) {
+            // Initialisation atomique : tous les ordinateurs adoptent la même année.
+            const result = await yearRef.transaction(current => normalizeSecretarySchoolYear(current) || active);
+            remote = normalizeSecretarySchoolYear(result.snapshot?.val());
+          }
+          if (remote) active = remote;
+        } catch (error) {
+          // Ne pas utiliser une ancienne année locale comme vérité : cela produisait des
+          // effectifs différents sur deux ordinateurs. Le cache sera réconcilié à la prochaine lecture.
+          console.warn('Année active Firebase indisponible; utilisation temporaire de l’année courante:', error);
+        }
+        window.__activeSecretarySchoolYear = active;
+        localStorage.setItem(ACTIVE_SCHOOL_YEAR_KEY, active);
+        const label = document.getElementById('activeSchoolYearLabel');
+        if (label) label.textContent = active;
+        return active;
+      }
       async function startNewAcademicYear(){
         const next=normalizeSecretarySchoolYear(
           document.getElementById('startNewYearSelect')?.value ||
@@ -9464,14 +11916,23 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         if(!confirm(message))return;
         try{
           showNotification('Création de la sauvegarde de '+current+'…','info');
-          const backupId=await createAcademicYearBackup(current);
+          const backupId=await createAcademicYearBackup(current,null,'YEAR_TRANSITION');
           await database.ref('schoolSettings').update({
             activeAcademicYear:next,
             previousAcademicYear:current,
             changedAt:Date.now(),
             changedBy:currentUser?.uid||''
           });
+          window.__activeSecretarySchoolYear = next;
           localStorage.setItem(ACTIVE_SCHOOL_YEAR_KEY,next);
+          if (typeof loadClasses === 'function') loadClasses();
+
+          // When returning to an older academic year, restore the latest backup
+          // for that year so its pupils/classes become visible again in Secretary.
+          const restored = await restoreLatestAcademicYearBackup(next);
+          if (restored) {
+            showNotification('Les données sauvegardées de '+next+' ont été récupérées.','info',5000);
+          }
           populateNewSchoolYearSelect();
           const enrolledYearEl=document.getElementById('enrolledAcademicYearFilter');
           if(enrolledYearEl) enrolledYearEl.value=next;
@@ -9483,7 +11944,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           const backupBadge=document.getElementById('startNewYearBackupBadge');
           if(backupBadge)backupBadge.textContent='Sauvegarde : '+current;
           await loadStartNewYearEnrollments(next);
-          await loadStartNewYearBackups(current);
+          await loadStartNewYearBackupYears(current);
           showNotification('Nouvelle année '+next+' démarrée. Sauvegarde créée : '+backupId+'. Les élèves inscrits sont maintenant disponibles pour leur affectation.','success',8000);
         }catch(error){
           console.error('Erreur passage à la nouvelle année scolaire:',error);
@@ -9491,9 +11952,10 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         }
       }
 
-      async function createAcademicYearBackup(year){
+      async function createAcademicYearBackup(year,includeStudentIds,reason){
         const targetYear=normalizeSecretarySchoolYear(year);
         if(!targetYear)throw new Error('Année scolaire invalide pour la sauvegarde.');
+        const requestedStudentIds=new Set((includeStudentIds||[]).map(id=>String(id)));
         const [studentsSnap,classesSnap,usersSnap]=await Promise.all([
           database.ref('students').once('value'),
           database.ref('classes').once('value'),
@@ -9505,8 +11967,9 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         let studentCount=0,classCount=0,teacherCount=0;
         studentsSnap.forEach(child=>{
           const student={id:child.key,...(child.val()||{})};
-          const studentYear=normalizeSecretarySchoolYear(student.academicYear||student.anneeAcademique||student.schoolYear||student.year||'');
-          if(studentYear===targetYear){
+          const studentYears=[student.academicYear,student.anneeAcademique,student.schoolYear,student.year]
+            .map(normalizeSecretarySchoolYear).filter(Boolean);
+          if(studentYears.includes(targetYear)||requestedStudentIds.has(String(child.key))){
             updates[`${base}/students/${child.key}`]=student;
             studentCount++;
           }
@@ -9534,6 +11997,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         updates[`${base}/meta`]={
           type:'ACADEMIC_YEAR_BACKUP',
           academicYear:targetYear,
+          reason:reason||'MANUAL',
           createdAt:Date.now(),
           createdBy:currentUser?.email||currentUser?.uid||'',
           studentCount,
@@ -9545,7 +12009,9 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
       }
 
       async function loadStartNewYearBackups(year){
-        const targetYear=normalizeSecretarySchoolYear(year)||getActiveSecretarySchoolYear();
+        const targetYear=normalizeSecretarySchoolYear(year)||
+          normalizeSecretarySchoolYear(document.getElementById('startNewYearBackupYearSelect')?.value)||
+          getActiveSecretarySchoolYear();
         const list=document.getElementById('startNewYearBackupList');
         const badge=document.getElementById('startNewYearBackupBadge');
         if(!list)return;
@@ -9562,13 +12028,20 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
             list.innerHTML='<div class="alert alert-light border mb-0 py-2">Aucune sauvegarde enregistrée pour cette année.</div>';
             return;
           }
-          list.innerHTML=items.slice(0,5).map(item=>{
+          list.innerHTML=items.map(item=>{
             const when=new Date(Number(item.createdAt||0)).toLocaleString('fr-FR');
+            const reasonLabel={
+              DELIBERATION_BEFORE:'Avant délibération',
+              DELIBERATION_AFTER:'Après délibération',
+              YEAR_TRANSITION:'Passage à une nouvelle année',
+              BEFORE_RESTORE:'Avant restauration',
+              MANUAL:'Sauvegarde manuelle'
+            }[item.reason]||'Sauvegarde';
             return `<div class="border rounded p-2 mb-2 bg-light">
-              <div class="fw-semibold">Backup ${when}</div>
+              <div class="fw-semibold">${reasonLabel} · ${when}</div>
               <div class="text-muted">Élèves : ${item.studentCount||0} · Classes : ${item.classCount||0} · Enseignants : ${item.teacherCount||0}</div>
               <button class="btn btn-sm btn-outline-warning mt-2" onclick='restoreAcademicYearBackup(${JSON.stringify(targetYear)},${JSON.stringify(item.id)})'>
-                <i class="bi bi-arrow-counterclockwise me-1"></i>Restaurer ce backup
+                <i class="bi bi-arrow-counterclockwise me-1"></i>Revenir à cette version
               </button>
             </div>`;
           }).join('');
@@ -9578,13 +12051,36 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         }
       }
 
+      async function loadStartNewYearBackupYears(preferredYear){
+        const select=document.getElementById('startNewYearBackupYearSelect');
+        if(!select)return loadStartNewYearBackups(preferredYear);
+        try{
+          const snap=await database.ref('academicYearBackups').once('value');
+          const years=new Set([getActiveSecretarySchoolYear()]);
+          snap.forEach(child=>{
+            const year=normalizeSecretarySchoolYear(child.key);
+            if(year&&child.hasChildren())years.add(year);
+          });
+          const sorted=[...years].sort((a,b)=>Number(b.split('-')[0])-Number(a.split('-')[0]));
+          select.innerHTML=sorted.map(year=>`<option value="${year}">${year}</option>`).join('');
+          const preferred=normalizeSecretarySchoolYear(preferredYear)||getActiveSecretarySchoolYear();
+          select.value=years.has(preferred)?preferred:getActiveSecretarySchoolYear();
+          await loadStartNewYearBackups(select.value);
+        }catch(error){
+          console.error('loadStartNewYearBackupYears',error);
+          showNotification('Impossible de charger les années avec sauvegardes : '+(error.message||error),'danger');
+        }
+      }
+
       async function restoreAcademicYearBackup(year,backupId){
         const targetYear=normalizeSecretarySchoolYear(year);
         if(!targetYear||!backupId)return;
-        if(!confirm('Restaurer le backup de '+targetYear+' ?\\n\\nLes classes et fiches élèves de cette sauvegarde remplaceront leur état sauvegardé. Cette opération ne supprime pas les données de la base, mais peut écraser des modifications faites après le backup.'))return;
+        if(!confirm('Revenir à l’année '+targetYear+' avec ce backup ?\\n\\nUne sauvegarde de l’année actuellement active sera créée avant la restauration, afin de pouvoir y revenir ensuite. Les fiches élèves et les affectations seront restaurées.'))return;
         try{
           const snap=await database.ref(`academicYearBackups/${targetYear}/${backupId}`).once('value');
           const backup=snap.val()||{};
+          if(!backup.meta||backup.meta.type!=='ACADEMIC_YEAR_BACKUP')throw new Error('Backup introuvable ou invalide.');
+          const currentYear=getActiveSecretarySchoolYear();
           const updates={};
           Object.entries(backup.students||{}).forEach(([sid,student])=>{
             if(student&&typeof student==='object')updates[`students/${sid}`]=student;
@@ -9600,16 +12096,35 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
             }
           });
           if(!Object.keys(updates).length)throw new Error('Backup vide ou incomplet.');
-          await database.ref().update(updates);
-          await database.ref('schoolSettings').update({
-            restoredAcademicYearBackup:backupId,
-            restoredAcademicYear:targetYear,
-            restoredAt:Date.now(),
-            restoredBy:currentUser?.email||currentUser?.uid||''
+          const currentBackupId=await createAcademicYearBackup(
+            currentYear,Object.keys(backup.students||{}),'BEFORE_RESTORE'
+          );
+          const restoredAt=Date.now();
+          Object.assign(updates,{
+            'schoolSettings/activeAcademicYear':targetYear,
+            'schoolSettings/previousAcademicYear':currentYear,
+            'schoolSettings/changedAt':restoredAt,
+            'schoolSettings/changedBy':currentUser?.uid||'',
+            'schoolSettings/restoredAcademicYearBackup':backupId,
+            'schoolSettings/restoredAcademicYear':targetYear,
+            'schoolSettings/restoredAt':restoredAt,
+            'schoolSettings/restoredBy':currentUser?.email||currentUser?.uid||''
           });
-          if(targetYear===getActiveSecretarySchoolYear()&&currentUser?.uid&&typeof loadStudents==='function')loadStudents(currentUser.uid);
-          await loadStartNewYearBackups(targetYear);
-          showNotification('Backup '+targetYear+' restauré : '+Object.keys(backup.students||{}).length+' élève(s) et '+Object.keys(backup.classes||{}).length+' classe(s).','success',8000);
+          await database.ref().update(updates);
+          window.__activeSecretarySchoolYear=targetYear;
+          localStorage.setItem(ACTIVE_SCHOOL_YEAR_KEY,targetYear);
+          populateNewSchoolYearSelect();
+          const enrolledYearEl=document.getElementById('enrolledAcademicYearFilter');
+          if(enrolledYearEl)enrolledYearEl.value=targetYear;
+          if(currentUser?.uid&&typeof loadStudents==='function')loadStudents(currentUser.uid);
+          renderAssignments();renderTests();renderExams();renderVacationWorks();
+          populateEnrolledBranchFilter();renderEnrolledStudents();
+          const currentBadge=document.getElementById('startNewYearCurrentBadge');
+          if(currentBadge)currentBadge.textContent='Année active : '+targetYear;
+          const backupBadge=document.getElementById('startNewYearBackupBadge');
+          if(backupBadge)backupBadge.textContent='Sauvegarde : '+targetYear;
+          await loadStartNewYearBackupYears(targetYear);
+          showNotification('Retour à '+targetYear+' effectué : '+Object.keys(backup.students||{}).length+' élève(s) restauré(s), '+Object.keys(backup.classes||{}).length+' classe(s). Sauvegarde de '+currentYear+' créée : '+currentBackupId+'.','success',8000);
         }catch(error){
           console.error('restoreAcademicYearBackup',error);
           showNotification('Erreur restauration du backup : '+(error.message||error),'danger');
@@ -9621,7 +12136,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         populateNewSchoolYearSelect();
         const currentBadge=document.getElementById('startNewYearCurrentBadge');
         if(currentBadge)currentBadge.textContent='Année active : '+active;
-        loadStartNewYearBackups(active);
+        loadStartNewYearBackupYears(active);
         loadStartNewYearEnrollments(active);
       }
 
@@ -9807,13 +12322,20 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           for(const row of selected){
             let studentId=row.studentId;
             const before=row.student?JSON.parse(JSON.stringify(row.student)):{};
+            const assignmentBranch=secretaryNormalizeBranch(row.branch||startNewYearStudentBranch(before)||'');
+            const targetClassRecord=[...(classesData||[]),...(allClassesData||[])].find(c=>
+              normalizeKey(c.name||c.className||c.class||c.classe||'')===normalizeKey(row.selectedClass) &&
+              (!assignmentBranch||secretaryNormalizeBranch(c.branch||c.branche||c.branchName||c.schoolBranch||'')===assignmentBranch) &&
+              (!normalizeSecretarySchoolYear(c.academicYear||c.anneeAcademique||c.schoolYear||c.year||'')||
+                normalizeSecretarySchoolYear(c.academicYear||c.anneeAcademique||c.schoolYear||c.year||'')===state.year)
+            );
+            const targetClassId=targetClassRecord?.id||targetClassRecord?.classId||row.selectedClass;
             if(!studentId){
               const ref=database.ref('students').push();
               studentId=ref.key;
               const i=row.inscription||{};
               const name=String(i.nomPrenom||i.name||row.name||'').trim();
-              const branch=row.branch||'';
-              updates[`students/${studentId}`]={
+              const newStudentData={
                 name,
                 dob:i.dateNaissance||i.dob||'',
                 gender:(i.sexe||i.gender||'').toString().toLowerCase().startsWith('g')?'Masculin':((i.sexe||i.gender||'')?'Féminin':''),
@@ -9821,14 +12343,30 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
                 phone:i.chefTelephone||i.parentPhone||i.phone||'',
                 parentEmail:i.parentEmail||'',
                 address:i.address||[i.ville,i.secteur,i.umurenge,i.akagari,i.umudugudu].filter(Boolean).join(', '),
-                branch,
-                branche:branch,
+                branch:assignmentBranch,
+                branche:assignmentBranch,
+                branchName:assignmentBranch,
+                schoolBranch:assignmentBranch,
                 class:row.selectedClass,
                 classe:row.selectedClass,
                 classes:[row.selectedClass],
+                className:row.selectedClass,
+                class_name:row.selectedClass,
+                classroom:row.selectedClass,
+                classAssigned:row.selectedClass,
+                assignedClass:row.selectedClass,
+                assignedClasses:[row.selectedClass],
+                classeAffectee:row.selectedClass,
+                classeAffectée:row.selectedClass,
+                classeDemandee:row.selectedClass,
+                classId:targetClassId,
+                classID:targetClassId,
+                classeId:targetClassId,
+                classeID:targetClassId,
                 academicYear:state.year,
                 anneeAcademique:state.year,
                 schoolYear:state.year,
+                year:state.year,
                 status:'Actif',
                 fromInscriptionRequest:row.inscriptionId,
                 source:i.source||i.origine||'inscription-scolaire',
@@ -9836,20 +12374,15 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
                 dateAdded:new Date().toISOString(),
                 updatedAt:now
               };
+              // Éviter le conflit Firebase d'une mise à jour parent + enfant dans le même update().
+              Object.entries(newStudentData).forEach(([field,value])=>{
+                updates[`students/${studentId}/${field}`]=value;
+              });
               updates[`inscriptions-scolaires/${row.inscriptionId}/studentId`]=studentId;
               created.push(studentId);
             }else{
-              updates[`students/${studentId}/class`]=row.selectedClass;
-              updates[`students/${studentId}/classe`]=row.selectedClass;
-              updates[`students/${studentId}/classes`]=[row.selectedClass];
-              updates[`students/${studentId}/academicYear`]=state.year;
-              updates[`students/${studentId}/anneeAcademique`]=state.year;
-              updates[`students/${studentId}/schoolYear`]=state.year;
+              secretaryAddCanonicalClassUpdates(updates, studentId, row.selectedClass, assignmentBranch, state.year);
               updates[`students/${studentId}/status`]='Actif';
-              if(row.branch){
-                updates[`students/${studentId}/branch`]=row.branch;
-                updates[`students/${studentId}/branche`]=row.branch;
-              }
               updates[`students/${studentId}/fromInscriptionRequest`]=row.inscriptionId;
             }
             updates[`students/${studentId}/newAcademicYearAssignment`]={
@@ -9902,7 +12435,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         try{
           const year=getActiveSecretarySchoolYear();
           const id=await createAcademicYearBackup(year);
-          await loadStartNewYearBackups(year);
+          await loadStartNewYearBackupYears(year);
           showNotification('Backup de '+year+' créé avec succès : '+id+'.','success');
         }catch(error){
           console.error('createStartNewYearBackup',error);
@@ -10421,9 +12954,22 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         transitionConfirmed: {},
         rawStudents: [],
         enrollmentIndex: [],
-        unlinkedEnrollments: []
+        unlinkedEnrollments: [],
+        annualBulletinIndex: new Map(),
+        annualBulletinIndexYear: '',
+        annualBulletinIndexBranch: '',
+        rosterYear: '',
+        rosterBranch: ''
       };
+      let delibEnrollmentLoadGeneration = 0;
+      let delibSavedResultsGeneration = 0;
+      let delibClassesGridGeneration = 0;
       function delibCurrentSchoolYearLabel() {
+        // Le module de délibération utilise la même année d'école partagée que le secrétariat.
+        if (typeof getActiveSecretarySchoolYear === 'function') {
+          const active = normalizeSecretarySchoolYear(getActiveSecretarySchoolYear());
+          if (active) return active;
+        }
         const now = new Date();
         const y = now.getFullYear();
         const startYear = now.getMonth() >= 7 ? y : y - 1;
@@ -10459,21 +13005,14 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         return 0;
       }
       function delibBuildSequence(branch) {
-        const key = normalizeKey(branch);
-        const names = (classesData || [])
-          .filter(c => !key || normalizeKey(c.branch || c.branche) === key)
-          .map(c => (c.name || '').toString().trim())
-          .filter(Boolean);
-        return Array.from(new Set(names)).sort(delibCompareClasses);
+        const key = normalizeKey(branch); const selectedYear = normalizeSecretarySchoolYear(delibState.year || '');
+        const names = getSecretaryClassesForYear(selectedYear, branch).map(c => String(c.name || c.className || c.class || c.classe || '').trim()).filter(Boolean);
+        (delibState.rawStudents || []).forEach(st => { const sb = normalizeKey(st.branch || st.branche || st.branchName || st.schoolBranch || ''); const sy = normalizeSecretarySchoolYear(st.academicYear || st.anneeAcademique || st.schoolYear || st.year || ''); const n = String(getSecretaryStudentClass(st) || st.class || st.classe || '').trim(); if ((!key || !sb || sb === key) && (!selectedYear || !sy || sy === selectedYear) && n) names.push(n); });
+        return Array.from(new Set(names.map(n => n.trim()).filter(Boolean))).sort(delibCompareClasses);
       }
       function delibFindClassNameInBranch(branch, targetClass) {
-        const key = normalizeKey(branch);
         const wanted = normalizeClassWithoutBranchSuffixForBulletin(targetClass).toUpperCase();
-        const candidates = (classesData || []).filter(c => {
-          const cb = normalizeKey(c.branch || c.branche || c.branchName || c.schoolBranch || '');
-          const n = String(c.name || c.class || c.classe || '').trim();
-          return (!key || cb === key) && normalizeClassWithoutBranchSuffixForBulletin(n).toUpperCase() === wanted;
-        }).map(c => String(c.name || c.class || c.classe || '').trim()).filter(Boolean);
+        const candidates = getSecretaryClassesForYear(getActiveSecretarySchoolYear(), branch).filter(c => normalizeClassWithoutBranchSuffixForBulletin(String(c.name || c.className || c.class || c.classe || '')).toUpperCase() === wanted).map(c => String(c.name || c.className || c.class || c.classe || '').trim()).filter(Boolean);
         return candidates.find(n => normalizeKey(n) === normalizeKey(targetClass)) || candidates[0] || '';
       }
       function delibSuggestNextClass(branch,className){
@@ -10489,11 +13028,11 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           if(level>=3) return {branch:'',class:'',crossBranch:false,endOfCycle:true};
           return {branch:branch,class:nextBase,crossBranch:false,endOfCycle:false,nurseryProgression:true};
         }
-        const seq=delibBuildSequence(branch);
+        const seq=getSecretaryClassesForYear(getActiveSecretarySchoolYear(), branch).map(c=>String(c.name||c.className||c.class||c.classe||'').trim()).filter(Boolean).sort(delibCompareClasses);
         const idx=seq.findIndex(c=>normalizeKey(c)===normalizeKey(className));
         if(idx>=0&&idx<seq.length-1)return {branch:branch,class:seq[idx+1],crossBranch:false,endOfCycle:false};
         if(token==='N3'&&normalizeKey(branch)!=='gisozi'){
-          const gisoziSeq=delibBuildSequence('gisozi').filter(c=>/^P1/i.test(normalizeClassWithoutBranchSuffixForBulletin(c)));
+          const gisoziSeq=getSecretaryClassesForYear(getActiveSecretarySchoolYear(),'gisozi').map(c=>String(c.name||c.className||c.class||c.classe||'').trim()).filter(c=>/^P1/i.test(normalizeClassWithoutBranchSuffixForBulletin(c))).sort(delibCompareClasses);
           return {branch:'gisozi',class:gisoziSeq[0]||'',crossBranch:true,endOfCycle:false};
         }
         if(token==='P5')return {branch:'',class:'',crossBranch:false,endOfCycle:true};
@@ -10503,37 +13042,93 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         return /^P\d/i.test(normalizeClassWithoutBranchSuffixForBulletin(className));
       }
       async function delibGetStudentAverage(student, branch, className) {
-        if (!delibIsPrimaryClass(className)) return { average: null, isNumeric: false };
+        const year = normalizeSecretarySchoolYear(delibState.year || delibCurrentSchoolYearLabel());
+        const branchKey = normalizeKey(secretaryNormalizeBranch(branch || ''));
+        const key = `${branchKey}|${normalizeClassWithoutBranchSuffixForBulletin(className)}|${String(student?.id || '')}`;
+        if (delibState.annualBulletinIndexYear === year && delibState.annualBulletinIndexBranch === branchKey && delibState.annualBulletinIndex instanceof Map) {
+          const indexed = delibState.annualBulletinIndex.get(key);
+          if (!indexed) return { average: null, isNumeric: false, hasAnnualBulletin: false };
+          return { average: indexed.average, isNumeric: indexed.isNumeric, hasAnnualBulletin: true, entry: indexed.entry };
+        }
         try {
           const candidates = getBulletinCollectionCandidates(branch, className);
           let best = null;
           for (const path of candidates) {
             const entries = await getBulletinEntriesByPathCached(path);
             entries.forEach(e => {
-              const sid = (e.studentId || e.studentUid || '').toString().trim();
-              if (sid !== student.id) return;
+              if (String(e.studentId || e.studentUid || '').trim() !== String(student.id)) return;
               if (normalizeTrimesterForBulletin(e.trimester || e.trimestre) !== 'BN') return;
+              const rawYear = e.academicYear || e.anneeAcademique || e.schoolYear || e.schoolyear || e.anneeScolaire || e.annee || e.year || '';
+              const entryYear = normalizeSecretarySchoolYear(rawYear);
+              if (entryYear && entryYear !== year) return;
+              const entryClass = e.class || e.classe || e.className || '';
+              if (entryClass && normalizeClassWithoutBranchSuffixForBulletin(entryClass) !== normalizeClassWithoutBranchSuffixForBulletin(className)) return;
               if (!best || getBulletinTimestamp(e) > getBulletinTimestamp(best)) best = e;
             });
           }
-          if (!best) return { average: null, isNumeric: false };
+          if (!best) return { average: null, isNumeric: false, hasAnnualBulletin: false };
           const raw = best.average ?? best.annualPct ?? best.percentage ?? calculateGeneralAverageSecretary(best);
           const avg = parseFloat((raw ?? '').toString().replace(',', '.').replace('%', ''));
-          return { average: Number.isNaN(avg) ? null : avg, isNumeric: !Number.isNaN(avg) };
+          return { average: Number.isNaN(avg) ? null : avg, isNumeric: !Number.isNaN(avg), hasAnnualBulletin: true, entry: best };
         } catch (err) {
           console.warn('delibGetStudentAverage error', err);
-          return { average: null, isNumeric: false };
+          return { average: null, isNumeric: false, hasAnnualBulletin: false };
         }
       }
+      async function delibPrepareAnnualBulletinIndex(year, branch) {
+        const targetYear = normalizeSecretarySchoolYear(year || delibCurrentSchoolYearLabel());
+        const branchKey = normalizeKey(secretaryNormalizeBranch(branch || ''));
+        const index = new Map();
+        const classNames = delibBuildSequence(secretaryNormalizeBranch(branch || ''));
+        const paths = new Map();
+        classNames.forEach(className => getBulletinCollectionCandidates(branch, className).forEach(path => {
+          if (!paths.has(path)) paths.set(path, new Set());
+          paths.get(path).add(className);
+        }));
+        for (const [path, possibleClasses] of paths.entries()) {
+          let entries = [];
+          try { entries = await getBulletinEntriesByPathCached(path); }
+          catch (err) { console.warn('Erreur chargement bulletins de deliberation', path, err); continue; }
+          for (const entry of entries) {
+            if (normalizeTrimesterForBulletin(entry.trimester || entry.trimestre) !== 'BN') continue;
+            const sid = String(entry.studentId || entry.studentUid || '').trim();
+            if (!sid) continue;
+            const rawYear = entry.academicYear || entry.anneeAcademique || entry.schoolYear || entry.schoolyear || entry.anneeScolaire || entry.annee || entry.year || '';
+            const entryYear = normalizeSecretarySchoolYear(rawYear);
+            if (entryYear && entryYear !== targetYear) continue;
+            const entryBranch = entry.branch || entry.schoolBranch || entry.branche || '';
+            if (branchKey && entryBranch && !isBranchCompatibleForBulletin(branch, entryBranch)) continue;
+            let entryClass = String(entry.class || entry.classe || entry.className || '').trim();
+            if (entryClass) {
+              entryClass = classNames.find(c => normalizeClassWithoutBranchSuffixForBulletin(c) === normalizeClassWithoutBranchSuffixForBulletin(entryClass)) || '';
+              if (!entryClass || !possibleClasses.has(entryClass)) continue;
+            } else {
+              // Legacy bulletin records may omit class; use the class encoded in the collection path.
+              entryClass = [...possibleClasses][0] || '';
+            }
+            if (!entryClass) continue;
+            const raw = entry.average ?? entry.annualPct ?? entry.percentage ?? calculateGeneralAverageSecretary(entry);
+            const parsed = parseFloat((raw ?? '').toString().replace(',', '.').replace('%', ''));
+            const key = `${branchKey}|${normalizeClassWithoutBranchSuffixForBulletin(entryClass)}|${sid}`;
+            const previous = index.get(key);
+            if (!previous || getBulletinTimestamp(entry) > getBulletinTimestamp(previous.entry)) {
+              index.set(key, { entry, average: Number.isNaN(parsed) ? null : parsed, isNumeric: !Number.isNaN(parsed) });
+            }
+          }
+        }
+        return index;
+      }
       function delibSuggestDecision(average) {
-        if (average === null || average === undefined) return 'ADMIS';
+        if (average === null || average === undefined || !Number.isFinite(Number(average))) return 'A_VERIFIER';
         if (average >= DELIB_CONFIG.passThreshold) return 'ADMIS';
         if (average >= DELIB_CONFIG.repechageThreshold) return 'REPECHAGE';
         return 'REDOUBLE';
       }
       async function delibLoadSavedResults(branch, year) {
+        const requestGeneration = ++delibSavedResultsGeneration;
         const key = normalizeKey(branch) || 'toutes';
         const snap = await database.ref(`deliberations/${year}/${key}`).once('value');
+        if (requestGeneration !== delibSavedResultsGeneration) return false;
         const data = snap.val() || {};
         delibState.results = {};
         delibState.classStatus = {};
@@ -10541,6 +13136,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           delibState.results[className] = students;
           delibState.classStatus[className] = students.__meta ? students.__meta.status : 'pending';
         });
+        return true;
       }
       function delibEnrollmentYear(inscription) {
         const raw = inscription?.academicYear || inscription?.anneeAcademique || inscription?.anneeScolaire || inscription?.schoolYear || inscription?.year || '';
@@ -10608,6 +13204,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         })[0];
       }
       async function delibLoadEnrollmentIndex(year, branch) {
+        const requestGeneration = ++delibEnrollmentLoadGeneration;
         const targetYear = normalizeSecretarySchoolYear(year || delibCurrentSchoolYearLabel());
         const targetBranch = secretaryNormalizeBranch(branch || '');
         const [studentsSnap, inscriptionsSnap] = await Promise.all([
@@ -10672,28 +13269,43 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           const previous = bestByStudent.get(String(student.id));
           if (!previous || score > previous._matchScore) bestByStudent.set(String(student.id), { inscription:i, student, _matchScore:score });
         });
-        delibState.rawStudents = students.filter(st => {
-          const y = normalizeSecretarySchoolYear(st.academicYear || st.anneeAcademique || st.schoolYear || st.year || '');
-          return !y || y === targetYear;
-        });
-        delibState.enrollmentIndex = delibState.rawStudents.map(st => {
+        const annualBulletinIndex = await delibPrepareAnnualBulletinIndex(targetYear, targetBranch);
+        if (requestGeneration !== delibEnrollmentLoadGeneration) return false;
+        // Keep historical student records available for the selected deliberation year.
+        // Eligibility is determined by the annual bulletin, not the current profile year.
+        delibState.rawStudents = students;
+        delibState.enrollmentIndex = students.map(st => {
           const item = bestByStudent.get(String(st.id));
           return { student:st, inscription:item?.inscription || null };
         });
         delibState.unlinkedEnrollments = unlinked;
-        return delibState.enrollmentIndex;
+        delibState.annualBulletinIndex = annualBulletinIndex;
+        delibState.annualBulletinIndexYear = targetYear;
+        delibState.annualBulletinIndexBranch = normalizeKey(targetBranch);
+        delibState.rosterYear = targetYear;
+        delibState.rosterBranch = normalizeKey(targetBranch);
+        return true;
       }
       function delibBuildCurrentClassRoster(className, branch) {
-        const target = normalizeClassWithoutBranchSuffixForBulletin(className);
         const b = secretaryNormalizeBranch(branch || '');
-        return (delibState.rawStudents || []).filter(st => {
-          const currentClass = normalizeClassWithoutBranchSuffixForBulletin(getSecretaryStudentClass(st));
-          const sb = secretaryNormalizeBranch(st.branch || st.branche || st.branchName || st.schoolBranch || '');
-          return currentClass === target && (!b || !sb || sb === b);
-        }).map(st => ({
-          student: st,
-          enrollment: (delibState.enrollmentIndex || []).find(x => String(x.student.id) === String(st.id))?.inscription || null
-        }));
+        const branchKey = normalizeKey(b || '');
+        const year = normalizeSecretarySchoolYear(delibState.year || delibCurrentSchoolYearLabel());
+        const roster = new Map();
+        (delibState.rawStudents || []).forEach(st => {
+          const studentBranch = secretaryStudentBranch(st);
+          const branchMatch = !b || studentBranch === b;
+          const exactClassMatch = branchMatch && secretaryStudentMatchesClass(st, className, b);
+          const bulletinKey = `${branchKey}|${normalizeClassWithoutBranchSuffixForBulletin(className)}|${String(st.id || '')}`;
+          const hasAnnualBulletin = delibState.annualBulletinIndexYear === year && delibState.annualBulletinIndexBranch === branchKey && delibState.annualBulletinIndex?.has(bulletinKey);
+          if (!exactClassMatch || !hasAnnualBulletin) return;
+          const id = String(st.id || '');
+          if (!id || roster.has(id)) return;
+          roster.set(id, {
+            student: st,
+            enrollment: (delibState.enrollmentIndex || []).find(x => String(x.student.id) === id)?.inscription || null
+          });
+        });
+        return [...roster.values()];
       }
       function delibAuditStatus(currentClass, registeredClass) {
         if (!registeredClass) return { key:'NO_REGISTERED_CLASS', label:'Inscription sans classe', cls:'warning' };
@@ -10812,17 +13424,16 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           return;
         }
         if (!confirm('Corriger la classe de ' + (current.name || 'cet élève') + ' ?\n\nClasse actuelle : ' + (oldClass || '—') + '\nClasse selon inscription : ' + cls + '\n\nLa correction sera enregistrée dans un historique pour permettre un retour en arrière.')) return;
-        const before = {
-          ['students/' + id + '/class']: Object.prototype.hasOwnProperty.call(current,'class') ? current.class : null,
-          ['students/' + id + '/classe']: Object.prototype.hasOwnProperty.call(current,'classe') ? current.classe : null,
-          ['students/' + id + '/classes']: Object.prototype.hasOwnProperty.call(current,'classes') ? current.classes : null
-        };
-        const after = {
-          ['students/' + id + '/class']: cls,
-          ['students/' + id + '/classe']: cls,
-          ['students/' + id + '/classes']: [cls]
-        };
-        const ref = database.ref(`studentClassCorrections/${delibState.year || delibCurrentSchoolYearLabel()}/${id}`).push();
+        const year = delibState.year || delibCurrentSchoolYearLabel();
+        const branch = secretaryNormalizeBranch(current.branch || current.branche || delibState.branch || '');
+        const after = {};
+        secretaryAddCanonicalClassUpdates(after, id, cls, branch, year);
+        const before = {};
+        Object.keys(after).forEach(path => {
+          const field = path.slice(('students/' + id + '/').length);
+          before[path] = Object.prototype.hasOwnProperty.call(current, field) ? current[field] : null;
+        });
+        const ref = database.ref(`studentClassCorrections/${year}/${id}`).push();
         await ref.set({ type:'ENROLLMENT_CLASS_CORRECTION', status:'active', inscriptionId:inscriptionId || '', oldClass:oldClass || '', newClass:cls, before, after, createdAt:Date.now(), createdBy:currentUser?.email || '' });
         await database.ref().update(after);
         await delibLoadEnrollmentIndex(delibState.year || delibCurrentSchoolYearLabel(), delibState.branch || selectedBranchConfig || '');
@@ -10849,23 +13460,30 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         showNotification('Correction de classe annulée.', 'success');
       }
       async function delibOpenHome() {
+        const requestGeneration = ++delibClassesGridGeneration;
         document.querySelectorAll('.delib-view').forEach(v => v.style.display = 'none');
         document.getElementById('delibHome').style.display = 'block';
         if (!document.getElementById('delibYearSelect').options.length) delibPopulateYearSelect();
         const branchLabel = document.getElementById('delibBranchLabel');
         if (branchLabel) branchLabel.textContent = formatBranchLabel(selectedBranchConfig) || '—';
-        await delibLoadEnrollmentIndex(delibState.year || delibCurrentSchoolYearLabel(), delibState.branch || selectedBranchConfig || '');
+        delibState.branch = selectedBranchConfig || '';
+        delibState.year = document.getElementById('delibYearSelect')?.value || delibCurrentSchoolYearLabel();
+        const rosterLoaded = await delibLoadEnrollmentIndex(delibState.year, delibState.branch);
+        if (!rosterLoaded || requestGeneration !== delibClassesGridGeneration) return;
         delibRenderEnrollmentAudit(false);
         await delibRenderClassesGrid();
       }
       async function delibOnBranchChange() {
+        const requestGeneration = ++delibClassesGridGeneration;
         delibState.branch = selectedBranchConfig || '';
         delibState.year = document.getElementById('delibYearSelect')?.value || delibCurrentSchoolYearLabel();
-        await delibLoadEnrollmentIndex(delibState.year, delibState.branch);
+        const rosterLoaded = await delibLoadEnrollmentIndex(delibState.year, delibState.branch);
+        if (!rosterLoaded || requestGeneration !== delibClassesGridGeneration) return;
         delibRenderEnrollmentAudit(false);
         await delibRenderClassesGrid();
       }
       async function delibRenderClassesGrid() {
+        const requestGeneration = ++delibClassesGridGeneration;
         const grid = document.getElementById('delibClassesGrid');
         const branch = selectedBranchConfig;
         delibState.branch = branch;
@@ -10875,7 +13493,13 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           document.getElementById('delibStartBtn').disabled = true;
           return;
         }
-        await delibLoadSavedResults(branch, delibState.year);
+        if (delibState.rosterYear !== normalizeSecretarySchoolYear(delibState.year) ||
+            delibState.rosterBranch !== normalizeKey(secretaryNormalizeBranch(branch || ''))) {
+          const rosterLoaded = await delibLoadEnrollmentIndex(delibState.year, branch);
+          if (!rosterLoaded || requestGeneration !== delibClassesGridGeneration) return;
+        }
+        const resultsLoaded = await delibLoadSavedResults(branch, delibState.year);
+        if (!resultsLoaded || requestGeneration !== delibClassesGridGeneration) return;
         const sequence = delibBuildSequence(branch);
         delibState.sequence = sequence;
         if (sequence.length === 0) {
@@ -10948,7 +13572,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         if (classTeachers.length === 0 && classStudents.length === 0) {
           tbody.innerHTML = `
             <tr>
-              <td colspan="5" class="text-center py-4">
+              <td colspan="6" class="text-center py-4">
                 <div class="alert alert-warning mb-0">
                   <i class="bi bi-exclamation-triangle-fill me-2"></i>
                   <strong>Attention:</strong> Cette classe n'a pas encore d'enseignant assigné.
@@ -10962,7 +13586,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         }
         
         if (classStudents.length === 0) {
-          tbody.innerHTML = `<tr><td colspan="5" class="text-center text-muted py-4">
+          tbody.innerHTML = `<tr><td colspan="6" class="text-center text-muted py-4">
             <i class="bi bi-info-circle me-1"></i>
             Aucun élève trouvé dans cette classe pour l’année de délibération.
           </td></tr>`;
@@ -10974,6 +13598,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
             <td><span class="text-muted small" id="delib-avg-${s.id}">…</span></td>
             <td>
               <select class="form-select form-select-sm delib-decision-select" id="delib-decision-${s.id}" onchange="delibOnDecisionChange('${s.id}')">
+                <option value="A_VERIFIER">&#9888; &Agrave; v&eacute;rifier (moyenne absente)</option>
                 <option value="ADMIS">✅ Admis</option>
                 <option value="REPECHAGE">🟠 Repêchage</option>
                 <option value="REDOUBLE">🔴 Redouble</option>
@@ -10991,6 +13616,28 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         `).join('');
         if (classTeachers.length === 0) tbody.insertAdjacentHTML('afterbegin', `<tr><td colspan="5"><div class="alert alert-warning mb-2"><i class="bi bi-exclamation-triangle-fill me-2"></i>Aucun enseignant assigné : la d?lib?ration reste possible.</div></td></tr>`);
         const existing = delibState.results[className] || {};
+        const targetClasses = getSecretaryClassesForYear(getActiveSecretarySchoolYear(), '');
+        tbody.innerHTML = classStudents.map(s => {
+          const saved = existing[s.id] || {};
+          const currentTarget = saved.nextClass || suggestion.class || '';
+          const currentTargetBranch = saved.nextBranch || suggestion.branch || branch || '';
+          const targetOptions = '<option value="">-- Choisir une classe réelle --</option>' + targetClasses.map(c => {
+            const n = String(c.name || c.className || c.class || c.classe || '').trim();
+            const b = getSecretaryClassBranch(c) || branch || '';
+            const selected = normalizeKey(n) === normalizeKey(currentTarget) && normalizeKey(b) === normalizeKey(currentTargetBranch) ? ' selected' : '';
+            return '<option value="' + delibHtml(n) + '" data-branch="' + delibHtml(b) + '"' + selected + '>' + delibHtml(n) + ' · ' + delibHtml(secretaryBranchLabel(b)) + '</option>';
+          }).join('');
+          return '<tr id="delib-row-' + delibHtml(s.id) + '">' +
+            '<td><strong>' + delibHtml(s.name || '—') + '</strong></td>' +
+            '<td><span class="text-muted small" id="delib-avg-' + delibHtml(s.id) + '">…</span></td>' +
+            '<td><select class="form-select form-select-sm delib-decision-select" id="delib-decision-' + delibHtml(s.id) + '" onchange="delibOnDecisionChange(\'' + delibHtml(s.id) + '\')">' +
+              '<option value="ADMIS">✅ Admis</option><option value="REPECHAGE">🟠 Repêchage</option><option value="REDOUBLE">🔴 Redouble</option></select></td>' +
+            '<td><select class="form-select form-select-sm" id="delib-repres-' + delibHtml(s.id) + '" style="display:none;"><option value="EN_ATTENTE">En attente</option><option value="REUSSI">Réussi (admis)</option><option value="ECHEC">Échoué (redouble)</option></select></td>' +
+            '<td><select class="form-select form-select-sm delib-target-class" id="delib-target-' + delibHtml(s.id) + '" data-student="' + delibHtml(s.id) + '" data-source-class="' + delibHtml(className) + '" onchange="delibOnTargetClassChange(\'' + delibHtml(s.id) + '\',\'' + delibHtml(className) + '\')">' + targetOptions + '</select></td>' +
+            '<td><input type="text" class="form-control form-control-sm" id="delib-comment-' + delibHtml(s.id) + '" placeholder="Commentaire (optionnel)"></td>' +
+          '</tr>';
+        }).join('');
+        if (classTeachers.length === 0) tbody.insertAdjacentHTML('afterbegin', '<tr><td colspan="6"><div class="alert alert-warning mb-2"><i class="bi bi-exclamation-triangle-fill me-2"></i>Aucun enseignant assigné : la délibération reste possible.</div></td></tr>');
         for (const s of classStudents) {
           const saved = existing[s.id];
           let average = saved?.average ?? null;
@@ -11000,7 +13647,9 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           }
           const avgEl = document.getElementById(`delib-avg-${s.id}`);
           if (avgEl) avgEl.textContent = average !== null ? `${average}%` : '—';
-          const decision = saved?.decision || delibSuggestDecision(average);
+          const decision = (average === null || average === undefined)
+            ? (saved?.decision && saved.decision !== 'ADMIS' ? saved.decision : 'A_VERIFIER')
+            : (saved?.decision || delibSuggestDecision(average));
           const decisionSelect = document.getElementById(`delib-decision-${s.id}`);
           if (decisionSelect) {
             decisionSelect.value = decision;
@@ -11020,8 +13669,8 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
             decision,
             repechageResult: saved?.repechageResult || 'EN_ATTENTE',
             comment: saved?.comment || '',
-            nextBranch: suggestion.branch,
-            nextClass: suggestion.class
+            nextBranch: saved?.nextBranch || suggestion.branch,
+            nextClass: saved?.nextClass || suggestion.class
           };
         }
       }
@@ -11031,41 +13680,101 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         select.className = 'form-select form-select-sm delib-decision-select ' + select.value.toLowerCase();
         if (repSelect) repSelect.style.display = select.value === 'REPECHAGE' ? 'block' : 'none';
       }
+      function delibOnTargetClassChange(studentId, sourceClassName) {
+        const select = document.getElementById('delib-target-' + studentId);
+        const targetClass = String(select?.value || '').trim();
+        const targetBranch = secretaryNormalizeBranch(select?.selectedOptions?.[0]?.dataset?.branch || '');
+        const bucket = delibState.results[sourceClassName] || {};
+        if (!bucket[studentId]) bucket[studentId] = {};
+        if (!targetClass) { bucket[studentId].nextClass = ''; bucket[studentId].nextBranch = ''; bucket[studentId].transitionAssigned = false; return; }
+        const realClass = getSecretaryClassesForYear(getActiveSecretarySchoolYear(), targetBranch).find(c => normalizeKey(c.name || c.className || c.class || c.classe) === normalizeKey(targetClass));
+        if (!realClass) { showNotification('Cette classe n’existe pas dans Firebase pour l’année active.', 'danger'); select.value = ''; return; }
+        bucket[studentId].nextClass = targetClass;
+        bucket[studentId].nextBranch = targetBranch || getSecretaryClassBranch(realClass) || delibState.branch;
+        bucket[studentId].transitionAssigned = true;
+      }
+      function delibOpenN3BranchModal(sourceClassName) {
+        const branches = (typeof getSecretaryTransferBranches === 'function' ? getSecretaryTransferBranches() : SECRETARY_BRANCHES || [])
+          .map(b => secretaryNormalizeBranch(b)).filter(Boolean);
+        const unique = [...new Set(branches)];
+        document.getElementById('delibN3BranchModal')?.remove();
+        const current = delibState.overrides[sourceClassName]?.branch || '';
+        const options = unique.map(b => '<option value="' + delibHtml(b) + '"' + (normalizeKey(b) === normalizeKey(current) ? ' selected' : '') + '>' + delibHtml(secretaryBranchLabel(b)) + '</option>').join('');
+        const html = '<div class="modal fade" id="delibN3BranchModal" tabindex="-1"><div class="modal-dialog modal-dialog-centered"><div class="modal-content border-0" style="border-radius:18px"><div class="modal-header bg-primary text-white"><h5 class="modal-title"><i class="bi bi-signpost-split-fill me-2"></i>N3 → Primaire</h5><button class="btn-close btn-close-white" data-bs-dismiss="modal"></button></div><div class="modal-body"><p class="mb-2">Choisissez la <strong>branche</strong> de l’école primaire pour ces élèves de <strong>N3</strong>.</p><select id="delibN3BranchSelect" class="form-select">' + options + '</select></div><div class="modal-footer"><button class="btn btn-light" data-bs-dismiss="modal">Annuler</button><button class="btn btn-primary" onclick="delibSetN3Destination(\'' + String(sourceClassName).replace(/'/g,"\\\\'") + '\')">Continuer vers P1</button></div></div></div></div>';
+        document.body.insertAdjacentHTML('beforeend', html);
+        new bootstrap.Modal(document.getElementById('delibN3BranchModal')).show();
+      }
+      function delibSetN3Destination(sourceClassName) {
+        const branch = secretaryNormalizeBranch(document.getElementById('delibN3BranchSelect')?.value || '');
+        if (!branch) { showNotification('Choisissez une branche primaire.', 'warning'); return; }
+        const targetClass = delibFindClassNameInBranch(branch, 'P1');
+        if (!targetClass) { showNotification('Aucune classe P1 réelle n’est enregistrée dans cette branche et cette année. Créez-la dans Gestion académique > Classes.', 'warning'); return; }
+        delibOverrideNextClassDirect(sourceClassName, targetClass, branch);
+        bootstrap.Modal.getInstance(document.getElementById('delibN3BranchModal'))?.hide();
+        delibRenderNextClassBanner(sourceClassName, { class: targetClass, branch, crossBranch: normalizeKey(branch) !== normalizeKey(delibState.branch), endOfCycle: false });
+        showNotification('Destination N3 définie : ' + secretaryBranchLabel(branch) + ' · ' + targetClass, 'success');
+      }
       function delibRenderNextClassBanner(className, suggestion) {
         const banner = document.getElementById('delibNextClassBanner');
-        const allClassNames = (classesData || []).map(c => c.name).filter(Boolean).sort(delibCompareClasses);
+        const allClasses = Array.isArray(classesData) ? classesData : [];
+        const branchValue = c => String(c.branch || c.branche || c.branchName || c.schoolBranch || c.school_branch || '').trim();
+        const branchOptions = [...new Set(allClasses.map(branchValue).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'fr'));
+        const targetBranch = suggestion.branch || delibState.branch || '';
+        const targetClasses = allClasses.filter(c => normalizeKey(branchValue(c)) === normalizeKey(targetBranch))
+          .map(c => String(c.name || c.className || c.class || c.classe || c.id || '').trim()).filter(Boolean).sort(delibCompareClasses);
         let message;
         if (suggestion.endOfCycle) {
-          message = `<i class="bi bi-mortarboard-fill text-success"></i> Fin du cycle primaire pour <strong>${className}</strong>.`;
+          message = `<i class="bi bi-mortarboard-fill text-success"></i> Fin du cycle pour <strong>${className}</strong>. Choisissez la branche et la classe de destination, ou libérez les élèves qui quittent l'école.`;
         } else if (suggestion.unknown || !suggestion.class) {
-          message = `<i class="bi bi-exclamation-triangle-fill text-warning"></i> Aucune classe suivante trouvée pour <strong>${className}</strong>. Choisissez-en une ou créez-la.`;
+          message = `<i class="bi bi-exclamation-triangle-fill text-warning"></i> Choisissez la destination des élèves admis de <strong>${className}</strong>.`;
         } else {
-          message = `<i class="bi bi-arrow-right-circle-fill text-primary"></i> Classe suivante suggérée pour <strong>${className}</strong> :
-            <strong>${suggestion.class}</strong> ${suggestion.crossBranch ? `(branche ${formatBranchLabel(suggestion.branch)})` : ''}`;
+          message = `<i class="bi bi-arrow-right-circle-fill text-primary"></i> Destination proposée pour <strong>${className}</strong> : <strong>${suggestion.class}</strong> — branche ${formatBranchLabel(targetBranch)}.`;
         }
+        const safeClassName = String(className).replace(/\\/g,'\\\\').replace(/'/g,"\\'");
         banner.innerHTML = `
           <div class="flex-grow-1">${message}</div>
-          <select id="delibNextClassSelect" class="form-select form-select-sm" onchange="delibOverrideNextClass('${className}')">
-            <option value="">-- Choisir manuellement --</option>
-            ${allClassNames.map(c => `<option value="${c}" ${c === suggestion.class ? 'selected' : ''}>${c}</option>`).join('')}
+          <label class="form-label small fw-bold mb-0" for="delibNextBranchSelect">Branche de destination</label>
+          <select id="delibNextBranchSelect" class="form-select form-select-sm" onchange="delibOnDestinationBranchChange('${safeClassName}')">
+            <option value="">-- Choisir une branche --</option>
+            ${branchOptions.map(b=>`<option value="${delibHtml(b)}" ${normalizeKey(b)===normalizeKey(targetBranch)?'selected':''}>${delibHtml(formatBranchLabel(b))}</option>`).join('')}
           </select>
-          <button class="btn btn-sm btn-success" onclick="delibImportAccountantStudents('${className}','${suggestion.class || ""}','${suggestion.branch || delibState.branch}')"><i class="bi bi-person-plus-fill"></i> Importer les Ã©lÃ¨ves inscrits (Comptable)</button>
+          <label class="form-label small fw-bold mb-0" for="delibNextClassSelect">Classe de destination</label>
+          <select id="delibNextClassSelect" class="form-select form-select-sm" onchange="delibOverrideNextClass('${safeClassName}')">
+            <option value="">-- Choisir une classe --</option>
+            ${targetClasses.map(c=>`<option value="${delibHtml(c)}" ${normalizeKey(c)===normalizeKey(suggestion.class)?'selected':''}>${delibHtml(c)}</option>`).join('')}
+            <option value="__RELEASE__">— Libérer l'élève / sortie de l'école —</option>
+          </select>
+          <div class="form-text w-100">La branche filtre les classes proposées. L'option « Libérer » marque les élèves comme sortis sans supprimer leurs dossiers.</div>
+          <button class="btn btn-sm btn-success" onclick="delibImportAccountantStudents('${safeClassName}','${String(suggestion.class||'').replace(/'/g,"\\'")}','${String(targetBranch).replace(/'/g,"\\'")}')"><i class="bi bi-person-plus-fill"></i> Importer les élèves inscrits (Comptable)</button>
           <button class="btn btn-sm btn-outline-primary" onclick="delibToggleQuickCreate()"><i class="bi bi-plus-circle"></i> Nouvelle classe</button>
           <div id="delibQuickCreate" style="display:none;width:100%;margin-top:10px;">
             <div class="input-group input-group-sm">
               <input type="text" id="delibNewClassName" class="form-control" placeholder="Nom (ex: P2C)">
               <select id="delibNewClassLevel" class="form-select"><option value="Primaire">Primaire</option><option value="Maternelle">Maternelle</option></select>
               <select id="delibNewClassBranch" class="form-select">
-                <option value="gisozi">Gisozi</option><option value="kacyiru">Kacyiru</option><option value="kimisagara">Kimisagara</option>
+                ${branchOptions.map(b=>`<option value="${delibHtml(b)}" ${normalizeKey(b)===normalizeKey(targetBranch)?'selected':''}>${delibHtml(formatBranchLabel(b))}</option>`).join('')}
               </select>
               <input type="number" id="delibNewClassCapacity" class="form-control" value="30" style="max-width:80px;">
-              <button class="btn btn-success" onclick="delibCreateQuickClass('${className}')">Créer</button>
+              <button class="btn btn-success" onclick="delibCreateQuickClass('${safeClassName}')">Créer</button>
             </div>
           </div>
         `;
       }
+      function delibOnDestinationBranchChange(className) {
+        const branchSelect = document.getElementById('delibNextBranchSelect');
+        const classSelect = document.getElementById('delibNextClassSelect');
+        const branch = branchSelect?.value || '';
+        const classes = (Array.isArray(classesData) ? classesData : []).filter(c =>
+          normalizeKey(c.branch || c.branche || c.branchName || c.schoolBranch || c.school_branch || '') === normalizeKey(branch)
+        ).map(c => String(c.name || c.className || c.class || c.classe || c.id || '').trim()).filter(Boolean).sort(delibCompareClasses);
+        if (!classSelect) return;
+        classSelect.innerHTML = '<option value="">-- Choisir une classe --</option>' +
+          classes.map(c => '<option value="' + delibHtml(c) + '">' + delibHtml(c) + '</option>').join('') +
+          '<option value="__RELEASE__">— Libérer l\'élève / sortie de l\'école —</option>';
+        delibOverrideNextClassDirect(className, '', branch);
+      }
       async function delibImportAccountantStudents(sourceClassName,targetClassName,targetBranch){
-        const year=delibState.year||delibCurrentSchoolYearLabel();
+        const year=getActiveSecretarySchoolYear()||delibState.year||delibCurrentSchoolYearLabel();
         const branch=secretaryNormalizeBranch(targetBranch||delibState.branch||'');
         try{
           const [is,ps,ss]=await Promise.all([database.ref('inscriptions-scolaires').once('value'),database.ref('registrationPayments').once('value'),database.ref('students').once('value')]);
@@ -11080,11 +13789,44 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           document.body.insertAdjacentHTML('beforeend',html);new bootstrap.Modal(document.getElementById('delibAccountantImportModal')).show();
         }catch(e){console.error(e);showNotification('Erreur Comptable : '+(e.message||e),'danger');}
       }
-      async function delibConfirmAccountantImport(targetClassName,targetBranch,sourceClassName){
-        const ids=[...document.querySelectorAll('.delib-import-check:checked')].map(x=>x.dataset.studentId);if(!ids.length){showNotification('SÃ©lectionnez au moins un Ã©lÃ¨ve.','warning');return;}
-        const year=delibState.year||delibCurrentSchoolYearLabel(),branch=secretaryNormalizeBranch(targetBranch||delibState.branch||''),u={},now=new Date().toISOString();
-        ids.forEach(id=>{u[`students/${id}/class`]=targetClassName;u[`students/${id}/classes`]=targetClassName;u[`students/${id}/branch`]=branch;u[`students/${id}/academicYear`]=year;u[`students/${id}/anneeAcademique`]=year;u[`students/${id}/importedFromAccountant`]=true;u[`students/${id}/accountantImportedAt`]=now;});
-        await database.ref().update(u);const s=await database.ref('students').once('value');studentsData=[];s.forEach(c=>studentsData.push({id:c.key,...(c.val()||{})}));bootstrap.Modal.getInstance(document.getElementById('delibAccountantImportModal'))?.hide();showNotification(`${ids.length} Ã©lÃ¨ve(s) importÃ©(s) vers ${targetClassName}.`,'success');await delibLoadClass(sourceClassName||targetClassName);
+      async function delibConfirmAccountantImport(targetClassName, targetBranch, sourceClassName) {
+        const ids = [...document.querySelectorAll('.delib-import-check:checked')].map(x => x.dataset.studentId);
+        if (!ids.length) {
+          showNotification('Sélectionnez au moins un élève.', 'warning');
+          return;
+        }
+        const year = getActiveSecretarySchoolYear() || delibState.year || delibCurrentSchoolYearLabel();
+        const branch = secretaryNormalizeBranch(targetBranch || delibState.branch || '');
+        const updates = {};
+        const now = new Date().toISOString();
+        const target = (classesData || []).find(c =>
+          normalizeKey(c.name || c.className || c.class || c.classe || '') === normalizeKey(targetClassName) &&
+          (!branch || secretaryNormalizeBranch(c.branch || c.branche || c.branchName || '') === branch)
+        );
+        if (!target) {
+          showNotification('La classe de destination n’existe pas dans la branche choisie.', 'danger');
+          return;
+        }
+        ids.forEach(id => {
+          secretaryAddCanonicalClassUpdates(updates, id, targetClassName, branch, year);
+          updates[`students/${id}/importedFromAccountant`] = true;
+          updates[`students/${id}/accountantImportedAt`] = now;
+          updates[`students/${id}/promotionStatus`] = 'ASSIGNED_NEW_STUDENT';
+          updates[`students/${id}/isNewStudent`] = false;
+          updates[`students/${id}/newStudent`] = false;
+        });
+        try {
+          await database.ref().update(updates);
+          const snapshot = await database.ref('students').once('value');
+          studentsData = [];
+          snapshot.forEach(child => studentsData.push({ id: child.key, ...(child.val() || {}) }));
+          bootstrap.Modal.getInstance(document.getElementById('delibAccountantImportModal'))?.hide();
+          showNotification(`${ids.length} élève(s) affecté(s) à ${targetClassName} avec synchronisation complète.`, 'success');
+          await delibLoadClass(sourceClassName || targetClassName);
+        } catch (error) {
+          console.error('delibConfirmAccountantImport', error);
+          showNotification('Erreur pendant l’affectation : ' + (error.message || error), 'danger');
+        }
       }
 
       function delibToggleQuickCreate() {
@@ -11107,29 +13849,43 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
       }
       function delibOverrideNextClass(className) {
         const select = document.getElementById('delibNextClassSelect');
-        const targetClass = select.value;
-        if (!targetClass) return;
-        const targetClassData = (classesData || []).find(c => c.name === targetClass);
-        const targetBranch = targetClassData ? (targetClassData.branch || targetClassData.branche) : delibState.branch;
-        delibOverrideNextClassDirect(className, targetClass, targetBranch);
+        const targetClass = select?.value || '';
+        const targetBranch = document.getElementById('delibNextBranchSelect')?.value || delibState.branch;
+        if (targetClass && targetClass !== '__RELEASE__') {
+          const targetClassData = (classesData || []).find(c =>
+            normalizeKey(c.name || c.className || c.class || c.classe || c.id || '') === normalizeKey(targetClass) &&
+            normalizeKey(c.branch || c.branche || c.branchName || c.schoolBranch || c.school_branch || '') === normalizeKey(targetBranch)
+          );
+          if (!targetClassData) {
+            showNotification('La classe choisie ne correspond pas à la branche de destination.', 'warning');
+            return;
+          }
+        }
+        delibOverrideNextClassDirect(className, targetClass, targetClass === '__RELEASE__' ? '' : targetBranch);
       }
       function delibOverrideNextClassDirect(className, targetClass, targetBranch) {
         delibState.overrides[className] = { class: targetClass, branch: targetBranch };
         const bucket = delibState.results[className] || {};
         Object.keys(bucket).forEach(sid => {
+          if (!bucket[sid]) return;
           bucket[sid].nextClass = targetClass;
           bucket[sid].nextBranch = targetBranch;
+          const targetSelect = document.getElementById('delib-target-' + sid);
+          if (targetSelect) {
+            const option = Array.from(targetSelect.options).find(o => normalizeKey(o.value) === normalizeKey(targetClass) && normalizeKey(o.dataset.branch || '') === normalizeKey(targetBranch || ''));
+            targetSelect.value = option ? option.value : '';
+          }
         });
       }
       // ===== TRANSITION ACADÉMIQUE : division/répartition =====
       function delibParallelClasses(branch, sourceClass) {
         const base=normalizeClassWithoutBranchSuffixForBulletin(sourceClass).toUpperCase();
-        return (classesData||[]).filter(c=>{const cb=normalizeKey(c.branch||c.branche);if(branch&&cb!==normalizeKey(branch))return false;const n=(c.name||c.class||c.classe||'').toString().trim().toUpperCase();return n.length===base.length+1&&n.startsWith(base)&&/^[A-Z]$/.test(n.slice(-1));}).map(c=>({name:c.name||c.class||c.classe,branch:c.branch||c.branche||branch,capacity:Number(c.capacity||c.maxStudents||c.maxCapacity)||0})).sort((a,b)=>a.name.localeCompare(b.name,'fr'));
+        return getSecretaryClassesForYear(getActiveSecretarySchoolYear(), branch).filter(c=>{const cb=normalizeKey(c.branch||c.branche);if(branch&&cb&&cb!==normalizeKey(branch))return false;const n=(c.name||c.class||c.classe||'').toString().trim().toUpperCase();return n.length===base.length+1&&n.startsWith(base)&&/^[A-Z]$/.test(n.slice(-1));}).map(c=>({name:c.name||c.class||c.classe,branch:c.branch||c.branche||branch,capacity:Number(c.capacity||c.maxStudents||c.maxCapacity)||0})).sort((a,b)=>a.name.localeCompare(b.name,'fr'));
       }
       function delibStudentUsesBus(s){const raw=[s?.transport,s?.transportType,s?.bus,s?.busId,s?.busName,s?.busRoute,s?.usesBus].filter(v=>v!==undefined&&v!==null&&String(v).trim()!=='').map(v=>String(v).trim().toLowerCase()).join(' ');return !!raw&&!['non','false','no','0','? pied','a pied','walk','walking'].some(x=>raw===x||raw.includes(x));}
       function delibBusGroupKey(s){const explicit=[s?.busId,s?.busName,s?.busRoute].find(v=>v!==undefined&&v!==null&&String(v).trim());return explicit?'BUS:'+String(explicit).trim().toLowerCase():(delibStudentUsesBus(s)?'BUS:__general__':'WALK:__general__');}
       function delibBuildBalancedSplitPlan(students,targets){if(!targets.length)return {};const plan={},counts=targets.map(()=>0),groups=new Map();students.forEach(st=>{const k=delibBusGroupKey(st);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(st);});const list=[...groups.entries()].sort((a,b)=>{const ab=a[0].startsWith('BUS:'),bb=b[0].startsWith('BUS:');return ab!==bb?(ab?-1:1):b[1].length-a[1].length;});list.forEach(([,members])=>members.forEach(st=>{let best=0;for(let i=1;i<targets.length;i++)if(counts[i]<counts[best])best=i;plan[st.id]=targets[best].name;counts[best]++;}));const total=students.length,base=Math.floor(total/targets.length),rem=total%targets.length,limits=targets.map((_,i)=>base+(i<rem?1:0));let guard=0;while(guard++<total*2){const hi=counts.findIndex((n,i)=>n>limits[i]),lo=counts.findIndex((n,i)=>n<limits[i]);if(hi<0||lo<0)break;const mover=students.find(st=>plan[st.id]===targets[hi].name&&!delibStudentUsesBus(st));if(!mover)break;plan[mover.id]=targets[lo].name;counts[hi]--;counts[lo]++;}return plan;}
-      function delibApplyTransitionPlan(className,plan){const bucket=delibState.results[className]||{};Object.entries(plan||{}).forEach(([sid,target])=>{if(!bucket[sid])return;const td=(classesData||[]).find(c=>(c.name||c.class||c.classe)===target);bucket[sid].nextClass=target;bucket[sid].nextBranch=td?.branch||td?.branche||delibState.branch;bucket[sid].transitionAssigned=true;});}
+      function delibApplyTransitionPlan(className,plan){const bucket=delibState.results[className]||{};Object.entries(plan||{}).forEach(([sid,target])=>{if(!bucket[sid])return;const all=getSecretaryClassesForYear(getActiveSecretarySchoolYear(), '');const td=all.find(c=>normalizeKey(c.name||c.className||c.class||c.classe)===normalizeKey(target)&&(!getSecretaryClassBranch(c)||getSecretaryClassBranch(c)===secretaryNormalizeBranch(delibState.branch)))||all.find(c=>normalizeKey(c.name||c.className||c.class||c.classe)===normalizeKey(target));const targetBranch=td?getSecretaryClassBranch(td):delibState.branch;bucket[sid].nextClass=target;bucket[sid].nextBranch=targetBranch;bucket[sid].transitionAssigned=true;const sel=document.getElementById('delib-target-'+sid);if(sel){const option=Array.from(sel.options).find(o=>normalizeKey(o.value)===normalizeKey(target)&&normalizeKey(o.dataset.branch||'')===normalizeKey(targetBranch||''));sel.value=option?option.value:'';}});}
       function delibShowTransitionModal(className,students,targets,plan){document.getElementById('delibTransitionModal')?.remove();const counts=targets.map(t=>students.filter(s=>plan[s.id]===t.name).length),bus=targets.map(t=>students.filter(s=>plan[s.id]===t.name&&delibStudentUsesBus(s)).length),summary=targets.map((t,i)=>`<span class="badge bg-primary me-1 mb-1">${t.name}: ${counts[i]} élève(s), ${bus[i]} bus</span>`).join(''),rows=students.map(s=>`<tr><td>${s.name||'?'}</td><td>${delibStudentUsesBus(s)?'<span class="badge bg-info text-dark">?? Bus</span>':'<span class="badge bg-light text-dark">? pied</span>'}</td><td><select class="form-select form-select-sm delib-transition-choice" data-student="${s.id}">${targets.map(t=>`<option value="${t.name}" ${plan[s.id]===t.name?'selected':''}>${t.name}</option>`).join('')}</select></td></tr>`).join('');const safeClass=String(className).replace(/'/g,"\\'");const html=`<div class="modal fade" id="delibTransitionModal" tabindex="-1"><div class="modal-dialog modal-xl modal-dialog-centered"><div class="modal-content border-0" style="border-radius:18px;overflow:hidden"><div class="modal-header bg-primary text-white"><div><h5 class="modal-title"><i class="bi bi-diagram-3-fill me-2"></i>Division de ${className}</h5><small>V?rifiez la répartition avant de continuer.</small></div><button class="btn-close btn-close-white" data-bs-dismiss="modal"></button></div><div class="modal-body"><div class="alert alert-info"><strong>R?partition propos?e :</strong><br>${summary}<hr class="my-2"><small>Priorit? aux groupes de bus, puis ?quilibre des effectifs. Vous pouvez modifier chaque élève.</small></div><div class="table-responsive" style="max-height:45vh"><table class="table table-sm align-middle"><thead><tr><th>élève</th><th>Transport</th><th>Nouvelle classe</th></tr></thead><tbody>${rows}</tbody></table></div></div><div class="modal-footer"><button class="btn btn-light" data-bs-dismiss="modal">Annuler</button><button class="btn btn-primary" onclick="delibConfirmTransition('${safeClass}')"><i class="bi bi-check2-circle me-1"></i>Confirmer et d?lib?rer</button></div></div></div></div>`;document.body.insertAdjacentHTML('beforeend',html);new bootstrap.Modal(document.getElementById('delibTransitionModal')).show();}
       async function delibConfirmTransition(className){const choices={};document.querySelectorAll('.delib-transition-choice').forEach(e=>choices[e.dataset.student]=e.value);delibApplyTransitionPlan(className,choices);delibState.transitionConfirmed[className]=true;bootstrap.Modal.getInstance(document.getElementById('delibTransitionModal'))?.hide();await delibSaveCurrentClass(true);}
 
@@ -11152,9 +13908,17 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           const decisionEl = document.getElementById(`delib-decision-${sid}`);
           const repEl = document.getElementById(`delib-repres-${sid}`);
           const commentEl = document.getElementById(`delib-comment-${sid}`);
+          const targetEl = document.getElementById(`delib-target-${sid}`);
           bucket[sid].decision = decisionEl ? decisionEl.value : bucket[sid].decision;
           bucket[sid].repechageResult = repEl ? repEl.value : bucket[sid].repechageResult;
           bucket[sid].comment = commentEl ? commentEl.value : bucket[sid].comment;
+          if (targetEl) {
+            const targetClass = String(targetEl.value || '').trim();
+            const targetBranch = secretaryNormalizeBranch(targetEl.selectedOptions?.[0]?.dataset?.branch || '');
+            const realTarget = targetClass ? getSecretaryClassesForYear(getActiveSecretarySchoolYear(), targetBranch).find(c => normalizeKey(c.name || c.className || c.class || c.classe) === normalizeKey(targetClass)) : null;
+            bucket[sid].nextClass = realTarget ? targetClass : '';
+            bucket[sid].nextBranch = realTarget ? (targetBranch || getSecretaryClassBranch(realTarget) || branch) : '';
+          }
         });
         const key = normalizeKey(branch) || 'toutes';
         const payload = { ...bucket, __meta: { status: 'done', decidedBy: currentUser?.email || '', decidedAt: Date.now() } };
@@ -11178,7 +13942,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         delibOpenHome();
       }
       function delibGetPendingNewStudents() {
-        const year=delibState.year;
+        const year=getActiveSecretarySchoolYear()||delibState.year;
         return (studentsData||[]).filter(st=>{
           const y=st.academicYear||st.anneeAcademique||'';
           const cls=getSecretaryStudentClass(st)||st.class||st.classe||'';
@@ -11196,13 +13960,45 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         if(!card||!body)return;
         const pending=delibGetPendingNewStudents(); count.textContent=String(pending.length);
         card.style.display=pending.length?'block':'none'; if(!pending.length)return;
-        body.innerHTML=`<div class="table-responsive"><table class="table table-sm align-middle mb-2"><thead><tr><th>élève</th><th>Branche</th><th>Classe à attribuer</th></tr></thead><tbody>${pending.map(st=>{const branch=secretaryNormalizeBranch(st.branch||st.branche||delibState.branch);return `<tr><td><strong>${st.name||st.nom||'?'}</strong><br><small class="text-muted">${st.reference||st.id}</small></td><td>${secretaryBranchLabel(branch)}</td><td><select class="form-select form-select-sm delib-new-student-class" data-student="${st.id}">${getSecretaryClassOptions(branch,'')}</select></td></tr>`;}).join('')}</tbody></table></div><button class="btn btn-sm btn-outline-primary" onclick="delibAssignPendingNewStudents()"><i class="bi bi-check2-circle me-1"></i>Enregistrer les affectations</button>`;
+        body.innerHTML=`<div class="table-responsive"><table class="table table-sm align-middle mb-2"><thead><tr><th>élève</th><th>Branche</th><th>Classe à attribuer</th></tr></thead><tbody>${pending.map(st=>{const branch=secretaryNormalizeBranch(st.branch||st.branche||delibState.branch);return `<tr><td><strong>${st.name||st.nom||'?'}</strong><br><small class="text-muted">${st.reference||st.id}</small></td><td>${secretaryBranchLabel(branch)}</td><td><select class="form-select form-select-sm delib-new-student-class" data-student="${st.id}">${getSecretaryClassOptions(branch,'',delibState.year || getActiveSecretarySchoolYear())}</select></td></tr>`;}).join('')}</tbody></table></div><button class="btn btn-sm btn-outline-primary" onclick="delibAssignPendingNewStudents()"><i class="bi bi-check2-circle me-1"></i>Enregistrer les affectations</button>`;
       }
       async function delibAssignPendingNewStudents() {
-        const updates={}, selects=[...document.querySelectorAll('.delib-new-student-class')]; let count=0;
-        selects.forEach(sel=>{if(!sel.value)return;const st=(studentsData||[]).find(x=>x.id===sel.dataset.student);if(!st)return;const branch=secretaryNormalizeBranch(st.branch||st.branche||delibState.branch);updates[`students/${st.id}/class`]=sel.value;updates[`students/${st.id}/classe`]=sel.value;updates[`students/${st.id}/classes`]=[sel.value];updates[`students/${st.id}/branch`]=branch;updates[`students/${st.id}/branche`]=branch;updates[`students/${st.id}/academicYear`]=delibState.year;updates[`students/${st.id}/anneeAcademique`]=delibState.year;updates[`students/${st.id}/promotionStatus`]='ASSIGNED_NEW_STUDENT';updates[`students/${st.id}/assignedAt`]=Date.now();count++;});
-        if(!count){showNotification('Choisissez au moins une classe pour un nouvel élève.','warning');return;}
-        try{await database.ref().update(updates);showNotification(`${count} nouvel(le)(s) élève(s) affecté(s).`,'success');delibRenderPendingNewStudents();}catch(e){showNotification("Erreur d’affectation : "+e.message,'danger');}
+        const updates = {};
+        const assignmentYear = getActiveSecretarySchoolYear() || delibState.year;
+        const selects = [...document.querySelectorAll('.delib-new-student-class')];
+        let count = 0;
+        selects.forEach(sel => {
+          if (!sel.value) return;
+          const st = (studentsData || []).find(x => String(x.id) === String(sel.dataset.student));
+          if (!st) return;
+          const branch = secretaryNormalizeBranch(st.branch || st.branche || delibState.branch);
+          const target = (classesData || []).find(c =>
+            normalizeKey(c.name || c.className || c.class || c.classe || '') === normalizeKey(sel.value) &&
+            (!branch || secretaryNormalizeBranch(c.branch || c.branche || c.branchName || '') === branch)
+          );
+          if (!target) {
+            console.warn('Affectation ignorée : classe cible absente de /classes', sel.value, st.id);
+            return;
+          }
+          secretaryAddCanonicalClassUpdates(updates, st.id, sel.value, branch, assignmentYear);
+          updates[`students/${st.id}/promotionStatus`] = 'ASSIGNED_NEW_STUDENT';
+          updates[`students/${st.id}/isNewStudent`] = false;
+          updates[`students/${st.id}/newStudent`] = false;
+          updates[`students/${st.id}/assignedAt`] = Date.now();
+          count++;
+        });
+        if (!count) {
+          showNotification('Choisissez une classe existante pour au moins un nouvel élève.', 'warning');
+          return;
+        }
+        try {
+          await database.ref().update(updates);
+          showNotification(`${count} nouvel(le)(s) élève(s) affecté(s) avec synchronisation des classes.`, 'success');
+          delibRenderPendingNewStudents();
+        } catch (e) {
+          console.error('delibAssignPendingNewStudents', e);
+          showNotification('Erreur d’affectation : ' + (e.message || e), 'danger');
+        }
       }
 
       function delibShowSummary() {
@@ -11258,6 +14054,18 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         delibRenderPendingNewStudents();
       }
       // ===== HISTORIQUE SÃ‰CURISÃ‰ : ANNULER / REFAIRE UNE DÃ‰LIBÃ‰RATION =====
+      // Firebase Realtime Database interdit "/" dans les clés d'un objet enfant.
+      // Les chemins sont encodés dans l'historique puis décodés avant update().
+      function delibDecodeHistoryPathMap(pathMap) {
+        const decoded = {};
+        Object.entries(pathMap || {}).forEach(([storedPath, value]) => {
+          let path = storedPath;
+          try { path = decodeURIComponent(storedPath); } catch (_) {}
+          decoded[path] = value;
+        });
+        return decoded;
+      }
+
       async function delibCreateApplicationHistory(updates, affectedIds) {
         const year = delibState.year || delibCurrentSchoolYearLabel();
         const key = normalizeKey(delibState.branch) || 'toutes';
@@ -11269,8 +14077,9 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           const student = snap.child(String(sid)).val() || {};
           Object.keys(updates).filter(path => path.startsWith(`students/${sid}/`)).forEach(path => {
             const field = path.slice(`students/${sid}/`.length);
-            before[path] = Object.prototype.hasOwnProperty.call(student, field) ? student[field] : null;
-            after[path] = updates[path] === undefined ? null : updates[path];
+            const safeHistoryKey = encodeURIComponent(path);
+            before[safeHistoryKey] = Object.prototype.hasOwnProperty.call(student, field) ? student[field] : null;
+            after[safeHistoryKey] = updates[path] === undefined ? null : updates[path];
           });
         });
         const ref = database.ref(`deliberationHistory/${year}/${key}`).push();
@@ -11298,12 +14107,93 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         });
         return { year, key, item: found };
       }
+      async function delibApplyPromotions() {
+        const year = delibState.year || delibCurrentSchoolYearLabel();
+        const targetYear = getActiveSecretarySchoolYear();
+        const branch = delibState.branch || selectedBranchConfig || '';
+        const updates = {};
+        const affectedIds = [];
+        const missingTargets = [];
+        const teacherSelects = [...document.querySelectorAll('.delib-teacher-select')];
+        const teacherByClass = new Map();
+        teacherSelects.forEach(el => {
+          const value = String(el.value || '').trim();
+          if (value) teacherByClass.set(normalizeKey(el.dataset.branch || '') + '|' + normalizeKey(el.dataset.class || ''), value);
+        });
+
+        Object.entries(delibState.results || {}).forEach(([sourceClass, bucket]) => {
+          Object.entries(bucket || {}).forEach(([studentId, data]) => {
+            if (!data || data.decision !== 'ADMIS') return;
+            const targetClass = String(data.nextClass || '').trim();
+            const targetBranch = secretaryNormalizeBranch(data.nextBranch || branch || '');
+            if (!studentId || studentId === '__meta') return;
+            const targetClassRecord = targetClass ? getSecretaryClassesForYear(targetYear, targetBranch).find(c => normalizeKey(c.name || c.className || c.class || c.classe) === normalizeKey(targetClass)) : null;
+            if (!targetClass || !targetClassRecord) {
+              missingTargets.push((data.studentName || studentId) + (targetClass ? ' (classe cible absente de Firebase pour l’année active)' : ' (classe cible manquante)'));
+              return;
+            }
+            affectedIds.push(studentId);
+            updates[`students/${studentId}/class`] = targetClass;
+            updates[`students/${studentId}/classe`] = targetClass;
+            updates[`students/${studentId}/classes`] = [targetClass];
+            updates[`students/${studentId}/branch`] = targetBranch;
+            updates[`students/${studentId}/branche`] = targetBranch;
+            updates[`students/${studentId}/academicYear`] = targetYear;
+            updates[`students/${studentId}/anneeAcademique`] = targetYear;
+            updates[`students/${studentId}/schoolYear`] = targetYear;
+            updates[`students/${studentId}/affectationYear`] = targetYear;
+            updates[`students/${studentId}/promotionStatus`] = 'PROMOTED';
+            updates[`students/${studentId}/promotedFromClass`] = sourceClass;
+            updates[`students/${studentId}/promotedAt`] = Date.now();
+            const teacherId = teacherByClass.get(normalizeKey(targetBranch) + '|' + normalizeKey(targetClass));
+            if (teacherId) {
+              const teacher = (teachersData || []).find(t => String(t.uid || t.id || '') === teacherId);
+              updates[`students/${studentId}/teacherId`] = teacherId;
+              updates[`students/${studentId}/teacherName`] = teacher?.name || '';
+            }
+          });
+        });
+
+        if (missingTargets.length) {
+          showNotification('Certaines promotions n’ont pas de classe suivante : ' + missingTargets.slice(0, 5).join(', ') + (missingTargets.length > 5 ? '…' : ''), 'warning');
+          return;
+        }
+        if (!affectedIds.length) {
+          showNotification('Aucun élève admis à transférer. Vérifiez les décisions et les classes suivantes.', 'warning');
+          return;
+        }
+        const uniqueIds = [...new Set(affectedIds)];
+        const confirmed = window.confirm(
+          'Confirmer le transfert/promotion de ' + uniqueIds.length + ' élève(s) ?\\n\\n' +
+          'Les élèves ADMIS seront déplacés vers leur classe suivante et leur branche/année seront mises à jour.\\n' +
+          'Une sauvegarde permettra d’annuler l’application.'
+        );
+        if (!confirmed) return;
+
+        const btn = document.getElementById('delibApplyBtn');
+        if (btn) { btn.disabled = true; btn.dataset.originalText = btn.innerHTML; btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Application…'; }
+        try {
+          await delibCreateApplicationHistory(updates, uniqueIds);
+          await database.ref().update(updates);
+          const snap = await database.ref('students').once('value');
+          studentsData = [];
+          snap.forEach(child => studentsData.push({ id: child.key, ...(child.val() || {}) }));
+          showNotification('Transfert terminé : ' + uniqueIds.length + ' élève(s) ont été affectés à leur nouvelle classe.', 'success');
+          await delibOpenHome();
+        } catch (e) {
+          console.error('delibApplyPromotions', e);
+          showNotification('Erreur pendant le transfert : ' + (e.message || e), 'danger');
+        } finally {
+          if (btn) { btn.disabled = false; btn.innerHTML = btn.dataset.originalText || '<i class="bi bi-rocket-takeoff-fill me-1"></i> Appliquer les promotions maintenant'; }
+        }
+      }
+
       async function delibUndoLastApplication() {
         if (!confirm('Annuler la derniÃ¨re application de cette dÃ©libÃ©ration ? Les champs modifiÃ©s seront restaurÃ©s Ã  leur Ã©tat prÃ©cÃ©dent.')) return;
         try {
           const { key, item } = await delibGetLastHistory('active');
           if (!item) { showNotification('Aucune application rÃ©cente Ã  annuler.', 'info'); return; }
-          await database.ref().update(item.before || {});
+          await database.ref().update(delibDecodeHistoryPathMap(item.before || {}));
           await database.ref(`deliberationHistory/${delibState.year || delibCurrentSchoolYearLabel()}/${key}/${item.id}/status`).set('undone');
           await database.ref(`deliberationHistory/${delibState.year || delibCurrentSchoolYearLabel()}/${key}/${item.id}/undoneAt`).set(Date.now());
           showNotification('DerniÃ¨re application annulÃ©e. Les Ã©lÃ¨ves ont retrouvÃ© leur Ã©tat prÃ©cÃ©dent.', 'success');
@@ -11318,7 +14208,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
         try {
           const { key, item } = await delibGetLastHistory('undone');
           if (!item) { showNotification('Aucune application annulÃ©e Ã  refaire.', 'info'); return; }
-          await database.ref().update(item.after || {});
+          await database.ref().update(delibDecodeHistoryPathMap(item.after || {}));
           await database.ref(`deliberationHistory/${delibState.year || delibCurrentSchoolYearLabel()}/${key}/${item.id}/status`).set('active');
           await database.ref(`deliberationHistory/${delibState.year || delibCurrentSchoolYearLabel()}/${key}/${item.id}/redoneAt`).set(Date.now());
           showNotification('Application refaite avec succÃ¨s.', 'success');
@@ -11350,7 +14240,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
             showNotification('Aucune sauvegarde de délibération disponible pour récupérer les anciennes classes.', 'warning');
             return;
           }
-          const before = found.before || {};
+          const before = delibDecodeHistoryPathMap(found.before || {});
           const paths = Object.keys(before).filter(p => /^students\//.test(p));
           if (!paths.length) {
             showNotification('La sauvegarde existe mais ne contient aucun champ élève à restaurer.', 'danger');
@@ -11389,7 +14279,7 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
           const history = await delibGetLastHistory('active');
           let restored = 0;
           if (history.item) {
-            const before = history.item.before || {};
+            const before = delibDecodeHistoryPathMap(history.item.before || {});
             restored = Object.keys(before).filter(path => /^students\//.test(path)).length;
             if (Object.keys(before).length) await database.ref().update(before);
             await database.ref(`deliberationHistory/${year}/${key}/${history.item.id}/status`).set('undone');
@@ -11418,18 +14308,27 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
       }
 
       async function delibApplyPromotions() {
-        if (!confirm('Appliquer les promotions maintenant ? Cette action met à jour la classe des élèves admis.')) return;
+        if (!confirm('Appliquer la délibération maintenant ? Les élèves concernés passeront à l’année scolaire suivante. L’année active de l’école restera inchangée jusqu’au démarrage manuel dans Start & New Year; une sauvegarde de l’état précédent sera créée.')) return;
         const teacherAssignments = {};
         document.querySelectorAll('.delib-teacher-select').forEach(sel => {
           if (sel.value) teacherAssignments[`${sel.dataset.branch}|${sel.dataset.class}`] = sel.value;
         });
         let applied = 0;
+        let released = 0;
         let staleStudents = 0;
         const updates = {};
+        const sourceYear=normalizeSecretarySchoolYear(delibState.year);
+        const assignmentYear=nextSecretarySchoolYear(sourceYear);
+        if(!sourceYear||!assignmentYear){
+          showNotification('Année de délibération invalide : impossible de calculer l’année suivante.','danger');
+          return;
+        }
         Object.entries(delibState.results).forEach(([sourceClassName, students]) => {
           Object.entries(students).forEach(([sid, data]) => {
             if (sid === '__meta') return;
-            const liveStudent = studentsData.find(st => st.id === sid);
+            const eligibleBulletinKey = `${normalizeKey(secretaryNormalizeBranch(delibState.branch || ''))}|${normalizeClassWithoutBranchSuffixForBulletin(sourceClassName)}|${String(sid)}`;
+            if (!delibState.annualBulletinIndex?.has(eligibleBulletinKey)) return;
+            const liveStudent = delibState.rawStudents.find(st => String(st.id) === String(sid)) || studentsData.find(st => String(st.id) === String(sid));
             const liveClass = getSecretaryStudentClass(liveStudent);
             const sameSourceClass = liveStudent && normalizeClassWithoutBranchSuffixForBulletin(liveClass) === normalizeClassWithoutBranchSuffixForBulletin(sourceClassName);
             if (!sameSourceClass) {
@@ -11437,31 +14336,50 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
               return;
             }
             if (data.decision === 'SUSPENDU') {
+              ['academicYear','anneeAcademique','schoolYear','year'].forEach(field => {
+                updates[`students/${sid}/${field}`] = assignmentYear;
+              });
               updates[`students/${sid}/promotionStatus`] = 'SUSPENDED_PENDING_REVIEW';
-              updates[`students/${sid}/promotionPendingYear`] = delibState.year;
+              updates[`students/${sid}/promotionPendingYear`] = assignmentYear;
               updates[`students/${sid}/deliberationStatus`] = 'SUSPENDU';
               return;
             }
+            if (data.decision === 'A_VERIFIER') return;
             const shouldPromote = data.decision === 'ADMIS' || (data.decision === 'REPECHAGE' && data.repechageResult === 'REUSSI');
             if (!shouldPromote) {
               if (data.decision === 'REDOUBLE') {
-                updates[`students/${sid}/academicYear`] = delibState.year;
-                updates[`students/${sid}/anneeAcademique`] = delibState.year;
+                secretaryAddCanonicalClassUpdates(
+                  updates, sid, sourceClassName, liveStudent.branch || liveStudent.branche || delibState.branch, assignmentYear
+                );
                 updates[`students/${sid}/promotionStatus`] = 'REDOUBLE';
               }
               return;
             }
-            if (!data.nextClass) {
-              updates[`students/${sid}/promotionStatus`] = 'WAITING_CLASS_ASSIGNMENT';
-              updates[`students/${sid}/promotionPendingYear`] = delibState.year;
+            if (data.nextClass === '__RELEASE__') {
+              const now = Date.now();
+              updates[`students/${sid}/promotionStatus`] = 'RELEASED';
+              updates[`students/${sid}/deliberationStatus`] = 'LIBERE';
+              updates[`students/${sid}/releasedFromSchool`] = true;
+              updates[`students/${sid}/releasedAt`] = now;
+              updates[`students/${sid}/releasedAcademicYear`] = delibState.year;
+              updates[`students/${sid}/lastPromotion`] = { fromClass: sourceClassName, fromBranch: liveStudent.branch || liveStudent.branche || delibState.branch, fromAcademicYear: liveStudent.academicYear || liveStudent.anneeAcademique || delibState.year, fromAverage: data.average, decision: data.decision, destination: 'RELEASED', at: now, year: delibState.year };
+              released++;
               return;
             }
-            updates[`students/${sid}/classes`] = [data.nextClass];
-            updates[`students/${sid}/class`] = data.nextClass;
-            updates[`students/${sid}/classe`] = data.nextClass;
-            if (data.nextBranch) { updates[`students/${sid}/branch`] = data.nextBranch; updates[`students/${sid}/branche`] = data.nextBranch; }
-            updates[`students/${sid}/academicYear`] = delibState.year;
-            updates[`students/${sid}/anneeAcademique`] = delibState.year;
+            if (!data.nextClass) {
+              ['academicYear','anneeAcademique','schoolYear','year'].forEach(field => {
+                updates[`students/${sid}/${field}`] = assignmentYear;
+              });
+              updates[`students/${sid}/promotionStatus`] = 'WAITING_CLASS_ASSIGNMENT';
+              updates[`students/${sid}/promotionPendingYear`] = assignmentYear;
+              return;
+            }
+            // Synchroniser tous les alias de classe en une seule écriture :
+            // sinon className/classId/assignedClass peuvent conserver l'ancienne classe
+            // et le même élève apparaît dans 2 ou 3 listes après la promotion.
+            secretaryAddCanonicalClassUpdates(
+              updates, sid, data.nextClass, data.nextBranch || delibState.branch, assignmentYear
+            );
             updates[`students/${sid}/promotionStatus`] = 'PROMOTED';
             updates[`students/${sid}/lastPromotion`] = { fromClass: sourceClassName, fromBranch: liveStudent.branch || liveStudent.branche || delibState.branch, fromAcademicYear: liveStudent.academicYear || liveStudent.anneeAcademique || delibState.year, fromAverage: data.average, decision: data.decision, at: Date.now(), year: delibState.year };
             const teacherKey = `${data.nextBranch || delibState.branch}|${data.nextClass}`;
@@ -11471,19 +14389,49 @@ body{background:linear-gradient(135deg,var(--eden-cream) 0%,#eef2f7 100%)!import
             applied++;
           });
         });
-        if (applied === 0) {
-          showNotification('Aucun élève à promouvoir (vérifiez les classes suivantes définies).', 'warning');
+        const changedStudentIds = [...new Set(Object.keys(updates)
+          .map(path => path.match(/^students\/([^/]+)\//)?.[1])
+          .filter(Boolean))];
+        if (!changedStudentIds.length) {
+          showNotification('Aucune modification valide à appliquer. Vérifiez les décisions, les bulletins et les classes de destination.', 'warning');
           return;
         }
         const affectedIds = Object.keys(delibState.results).flatMap(className => Object.keys(delibState.results[className] || {}).filter(sid => sid !== '__meta'));
-        await delibCreateApplicationHistory(updates, affectedIds);
-        await database.ref().update(updates);
-        await database.ref(`deliberations/${delibState.year}/__applied`).set({ at: Date.now(), by: currentUser?.email || '', count: applied });
+        let sourceBackupId;
+        try{
+          sourceBackupId=await createAcademicYearBackup(sourceYear,changedStudentIds,'DELIBERATION_BEFORE');
+          await delibCreateApplicationHistory(updates, affectedIds);
+          await database.ref().update(updates);
+        }catch(error){
+          console.error('delibApplyPromotions: préparation ou application échouée',error);
+          showNotification('Délibération non appliquée : impossible de sauvegarder ou mettre à jour les dossiers. '+(error.message||error),'danger',8000);
+          return;
+        }
+        let destinationBackupId='';
+        let destinationBackupError='';
+        const advancedStudentIds=changedStudentIds.filter(sid=>updates[`students/${sid}/academicYear`]===assignmentYear);
+        if(advancedStudentIds.length){
+          try{
+            destinationBackupId=await createAcademicYearBackup(assignmentYear,advancedStudentIds,'DELIBERATION_AFTER');
+          }catch(error){
+            console.error('delibApplyPromotions: sauvegarde de l’année suivante échouée',error);
+            destinationBackupError=error.message||String(error);
+          }
+        }
+        try{
+          await database.ref(`deliberations/${delibState.year}/__applied`).set({ at: Date.now(), by: currentUser?.email || '', count: applied + released, promotedCount: applied, releasedCount: released });
+        }catch(error){
+          console.error('delibApplyPromotions: métadonnées de délibération non enregistrées',error);
+        }
+        loadStartNewYearBackupYears(sourceYear);
+        const summary=`${applied} élève(s) promu(s), ${released} élève(s) libéré(s); ${changedStudentIds.length} dossier(s) modifié(s).`;
+        const staleSummary=staleStudents?` ${staleStudents} élève(s) n'ont pas été modifié(s), car leur classe actuelle ne correspondait plus à la classe délibérée.`:'';
+        const backupSummary=` Année précédente sauvegardée (${sourceYear}, ${sourceBackupId}).${destinationBackupId?` Version après délibération sauvegardée (${assignmentYear}, ${destinationBackupId}).`:''}`;
+        const backupWarning=destinationBackupError?` AVERTISSEMENT : la sauvegarde de ${assignmentYear} a échoué (${destinationBackupError}).`:'';
         showNotification(
-          staleStudents
-            ? `${applied} élève(s) promu(s). ${staleStudents} élève(s) n'ont pas été modifié(s) car leur classe actuelle ne correspondait plus à la classe de délibération. Utilisez « Annuler et recommencer » pour restaurer puis refaire la délibération.`
-            : `${applied} élève(s) promu(s) avec succès.`,
-          staleStudents ? 'warning' : 'success'
+          `${summary} ${advancedStudentIds.length} élève(s) passent à ${assignmentYear}; l’année active reste ${getActiveSecretarySchoolYear()} jusqu’au démarrage manuel dans Start & New Year.${staleSummary}${backupSummary}${backupWarning}`,
+          staleStudents||destinationBackupError?'warning':'success',
+          10000
         );
       }
 
