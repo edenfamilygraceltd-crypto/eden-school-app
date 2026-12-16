@@ -40,7 +40,7 @@
   const testCollectionPath=(cls,trim)=>basePath('tests',cls,trim)+'/tests';
   const examPath=(cls,trim)=>basePath('exam',cls,trim)+'/exam';
   const scoreKey=sub=>sub.key;
-  const maxFor=(sub,type)=>isUpperLevelTeacher()?Number(type==='tests'?sub.testMax:sub.examMax):(type==='tests'?Number(sub.testMax)/2:sub.examMax);
+  const maxFor=(sub,type)=>type==='tests'?Number(sub.testMax)/2:Number(sub.examMax);
   const formatPoints=value=>Number.isInteger(Number(value))?String(Number(value)):Number(value).toLocaleString('fr-FR',{maximumFractionDigits:2});
   const status=(type,msg)=>{const el=$(pagePrefix(type)+'-status');if(el)el.textContent=msg};
   const mention=p=>p>=80?'TRÈS BIEN':p>=70?'BIEN':p>=60?'ASSEZ BIEN':p>=50?'PASSABLE':'INSUFFISANT';
@@ -324,8 +324,10 @@
       const [testsSnap,examSnap]=await Promise.all([db.ref(base+'/tests').once('value'),db.ref(base+'/exam').once('value')]);
       const tests=testsSnap.val()||{},exam=(examSnap.val()||{}).scores?.[studentId]||{};
       subjectsPrimary().forEach((sub,idx)=>{
-        const values=Object.values(tests).map(t=>t?.scores?.[studentId]?.[sub.key]).filter(v=>v!==undefined&&v!==null&&v!=='').map(Number).filter(Number.isFinite);
-        if(values.length){const avg=values.reduce((a,b)=>a+b,0)/values.length;setV('si-t'+trim+'-test-'+idx,Number(avg.toFixed(2)));}
+        const values=Object.entries(tests).filter(([id])=>id!=='_meta').slice(0,2)
+          .map(([,test])=>test?.scores?.[studentId]?.[sub.key])
+          .filter(v=>v!==undefined&&v!==null&&v!=='').map(Number).filter(Number.isFinite);
+        if(values.length){const total=values.reduce((sum,value)=>sum+value,0);setV('si-t'+trim+'-test-'+idx,Number(total.toFixed(3)));}
         if(exam[sub.key]!==undefined&&exam[sub.key]!==null)setV('si-t'+trim+'-ex-'+idx,Number(exam[sub.key]));
       });
       recalculate();
