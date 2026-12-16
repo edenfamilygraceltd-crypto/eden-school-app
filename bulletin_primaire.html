@@ -1386,6 +1386,10 @@ function formatDecimal(num) {
   if (!Number.isFinite(numeric)) return '0.000';
   return numeric.toFixed(3).replace(',', '.');
 }
+function formatBulletinDecimal(value) {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric.toFixed(1) : '';
+}
 function roundDecimal(num) {
   const numeric = Number(num);
   if (!Number.isFinite(numeric)) return 0;
@@ -2663,7 +2667,7 @@ function primaryTeacherNameVisible(b = {}) {
 }
 
 function buildUpperLevelBulletinHtml(b) {
-  const d=b.data||{},rows=Array.isArray(d.rows)?d.rows:[],fmt=v=>formatDecimal(Number(v)||0);
+  const d=b.data||{},rows=Array.isArray(d.rows)?d.rows:[],fmt=v=>formatBulletinDecimal(Number(v)||0);
   const savedTrim=Number(b.trimestre||b.trimester||currentTrim||0);
   const termIndexes=isAnnualMode||savedTrim<1||savedTrim>3?[0,1,2]:[savedTrim-1];
   const totals={test:0,exam:0,total:0,maxTest:0,maxExam:0,maxTotal:0};
@@ -2688,9 +2692,12 @@ function buildBulletinHtml(b) {
   if(isUpperLevelTeacher()) return buildUpperLevelBulletinHtml(b);
   const d = b.data;
   const maxGrand = d.maxGrand || (currentTrim ? TRIM_MAX_GRAND : ANNUAL_MAX_GRAND);
-  const trim1Pct = b.trim1Pct || (d.tri[0] ? formatDecimal(d.tri[0] / 1000 * 100) : '');
-  const trim2Pct = b.trim2Pct || (d.tri[1] ? formatDecimal(d.tri[1] / 1000 * 100) : '');
-  const trim3Pct = b.trim3Pct || (d.tri[2] ? formatDecimal(d.tri[2] / 1000 * 100) : '');
+  const trim1PctRaw = b.trim1Pct || (d.tri[0] ? d.tri[0] / 1000 * 100 : '');
+  const trim2PctRaw = b.trim2Pct || (d.tri[1] ? d.tri[1] / 1000 * 100 : '');
+  const trim3PctRaw = b.trim3Pct || (d.tri[2] ? d.tri[2] / 1000 * 100 : '');
+  const trim1Pct = trim1PctRaw !== '' ? formatBulletinDecimal(trim1PctRaw) : '';
+  const trim2Pct = trim2PctRaw !== '' ? formatBulletinDecimal(trim2PctRaw) : '';
+  const trim3Pct = trim3PctRaw !== '' ? formatBulletinDecimal(trim3PctRaw) : '';
   const annualPlace = b.annualPlace || b.place || '';
   const teacherVisible = primaryTeacherNameVisible(b);
 
@@ -2712,26 +2719,26 @@ function buildBulletinHtml(b) {
   const tbl1Rows = d.rows.map(r => `
     <tr>
       ${subjectCell(r.subject)}
-      <td>${r.maxTest}</td><td>${r.maxEx}</td><td>${r.maxTotal}</td>
-      <td>${r.t1.test||''}</td><td>${r.t1.ex||''}</td><td>${r.t1.total ? formatDecimal(r.t1.total) : ''}</td>
-      <td>${r.t2.test||''}</td><td>${r.t2.ex||''}</td><td>${r.t2.total ? formatDecimal(r.t2.total) : ''}</td>
-      <td>${r.t3.test||''}</td><td>${r.t3.ex||''}</td><td>${r.t3.total ? formatDecimal(r.t3.total) : ''}</td>
-      <td>${r.annualMax}</td><td>${r.annualTotal ? formatDecimal(r.annualTotal) : ''}</td><td>${r.annualTotal?formatDecimal(r.annualPct)+'%':''}</td>
+      <td>${formatBulletinDecimal(r.maxTest)}</td><td>${formatBulletinDecimal(r.maxEx)}</td><td>${formatBulletinDecimal(r.maxTotal)}</td>
+      <td>${r.t1.test ? formatBulletinDecimal(r.t1.test) : ''}</td><td>${r.t1.ex ? formatBulletinDecimal(r.t1.ex) : ''}</td><td>${r.t1.total ? formatBulletinDecimal(r.t1.total) : ''}</td>
+      <td>${r.t2.test ? formatBulletinDecimal(r.t2.test) : ''}</td><td>${r.t2.ex ? formatBulletinDecimal(r.t2.ex) : ''}</td><td>${r.t2.total ? formatBulletinDecimal(r.t2.total) : ''}</td>
+      <td>${r.t3.test ? formatBulletinDecimal(r.t3.test) : ''}</td><td>${r.t3.ex ? formatBulletinDecimal(r.t3.ex) : ''}</td><td>${r.t3.total ? formatBulletinDecimal(r.t3.total) : ''}</td>
+      <td>${formatBulletinDecimal(r.annualMax)}</td><td>${r.annualTotal ? formatBulletinDecimal(r.annualTotal) : ''}</td><td>${r.annualTotal ? formatBulletinDecimal(r.annualPct)+'%' : ''}</td>
     </tr>`).join('');
 
-  const grandPct = d.totalAnnual ? d.annualPct+'%' : '';
+  const grandPct = d.totalAnnual ? formatBulletinDecimal(d.annualPct)+'%' : '';
 
   // ── Tableau 2 — only the 6 main subjects (no Art/Phys) —
   const tbl2Rows = d.rows.filter(r => SUBJECTS_EXAM.includes(r.subject)).map(r => {
     const subMax = r.annualMax;
     const subTotal = r.annualTotal ? Math.round(Number(r.annualTotal) * 10) / 10 : 0;
-    const subPct = subMax && subTotal ? formatDecimal(subTotal/subMax*100) + '%' : '';
+    const subPct = subMax && subTotal ? formatBulletinDecimal(subTotal/subMax*100) + '%' : '';
     const g = subMax && subTotal ? grade(parseFloat(subTotal/subMax*100)) : '';
     const gradeClass = g ? 'bul-grade-'+g.toLowerCase() : '';
     return `<tr>
       ${subjectCell(r.subject)}
-      <td>${subMax}</td>
-      <td>${subTotal ? formatDecimal(Number(subTotal)) : ''}</td>
+      <td>${formatBulletinDecimal(subMax)}</td>
+      <td>${subTotal ? formatBulletinDecimal(subTotal) : ''}</td>
       <td>${subPct}</td>
       <td class="${gradeClass}">${g}</td>
       <td>${g}</td>
@@ -2741,7 +2748,7 @@ function buildBulletinHtml(b) {
   const examSubjects = d.rows.filter(r => SUBJECTS_EXAM.includes(r.subject));
   const examTotal = examSubjects.reduce((s,r)=>s+r.annualTotal,0);
   const examMax = examSubjects.reduce((s,r)=>s+r.annualMax,0);
-  const examPct = examMax && examTotal ? formatDecimal(examTotal/examMax*100) + '%' : '';
+  const examPct = examMax && examTotal ? formatBulletinDecimal(examTotal/examMax*100) + '%' : '';
 
   // ── Logos — use local assets to avoid DNS failure (ERR_NAME_NOT_RESOLVED) ──
   const logoRwanda  = 'https://res.cloudinary.com/deacjkwxy/image/upload/v1774931378/logo_rwanda_nb0ize.png';
@@ -3423,11 +3430,11 @@ ${bulletinCSS}
         <tr class="grand-row">
           <td>GRAND TOTAL</td>
           <td>500</td><td>500</td><td>1000</td>
-          <td colspan="2"></td><td>${d.tri[0] ? formatDecimal(d.tri[0]) : ''}</td>
-          <td colspan="2"></td><td>${d.tri[1] ? formatDecimal(d.tri[1]) : ''}</td>
-          <td colspan="2"></td><td>${d.tri[2] ? formatDecimal(d.tri[2]) : ''}</td>
-          <td>${maxGrand}</td>
-          <td>${d.totalAnnual ? formatDecimal(d.totalAnnual) : ''}</td>
+          <td colspan="2"></td><td>${d.tri[0] ? formatBulletinDecimal(d.tri[0]) : ''}</td>
+          <td colspan="2"></td><td>${d.tri[1] ? formatBulletinDecimal(d.tri[1]) : ''}</td>
+          <td colspan="2"></td><td>${d.tri[2] ? formatBulletinDecimal(d.tri[2]) : ''}</td>
+          <td>${formatBulletinDecimal(maxGrand)}</td>
+          <td>${d.totalAnnual ? formatBulletinDecimal(d.totalAnnual) : ''}</td>
           <td>${grandPct}</td>
         </tr>
         <tr class="pct-row">
@@ -3435,7 +3442,7 @@ ${bulletinCSS}
           <td colspan="3" style="font-weight:900;background:#fffbe6;">${trim1Pct ? trim1Pct + '%' : '—'}</td>
           <td colspan="3" style="font-weight:900;background:#fffbe6;">${trim2Pct ? trim2Pct + '%' : '—'}</td>
           <td colspan="3" style="font-weight:900;background:#fffbe6;">${trim3Pct ? trim3Pct + '%' : '—'}</td>
-          <td colspan="3" style="font-weight:900;background:#e8f5e9;">${d.totalAnnual ? formatDecimal(d.annualPct) + '%' : '—'}</td>
+          <td colspan="3" style="font-weight:900;background:#e8f5e9;">${d.totalAnnual ? formatBulletinDecimal(d.annualPct) + '%' : '—'}</td>
         </tr>
         <tr class="pct-row">
           <td colspan="4" style="text-align:left;padding-left:2mm;font-weight:900;font-size:6pt;">PLACE</td>
@@ -3464,8 +3471,8 @@ ${bulletinCSS}
         ${tbl2Rows}
         <tr class="grand-row">
           <td>GRAND TOTAL</td>
-          <td>${examMax||0}</td>
-          <td>${examTotal ? formatDecimal(examTotal) : ''}</td>
+          <td>${formatBulletinDecimal(examMax||0)}</td>
+          <td>${examTotal ? formatBulletinDecimal(examTotal) : ''}</td>
           <td>${examPct}</td>
           <td></td>
           <td></td>
