@@ -2649,13 +2649,14 @@ async function previewAndPrint(){
 
 // ===== BUILD BULLETIN HTML — A4 PORTRAIT FIDÈLE AU PDF =====
 function primaryTeacherNameVisible(b = {}) {
-  if (typeof isAnnualMode !== 'undefined' && isAnnualMode) return true;
+  if (typeof b.showTeacherName === 'boolean') return b.showTeacherName;
 
   const raw = String(
     b?.trimester ?? b?.trimestre ?? b?.period ?? b?.periode ?? b?.bulletinTrimester ?? ''
   ).trim().toUpperCase();
-  if (/^(BN|ANNU|ANNUEL|ANNUELLE|ANNUAL)$/.test(raw) || raw.includes('ANNU')) return true;
+  if (/^(BN|ANNU|ANNUEL|ANNUELLE|ANNUAL)$/.test(raw) || raw.includes('ANNU')) return false;
   if (/^(3|T3|TRIM3|TRIMESTRE3|3E|3ÈME|3EME)$/.test(raw) || raw.includes('TRIMESTRE 3') || raw.includes('TRIMESTRE3')) return true;
+  if (raw) return false;
 
   if (typeof currentTrim !== 'undefined' && Number(currentTrim) === 3) return true;
   return false;
@@ -4283,6 +4284,8 @@ async function assignPlaces(){
 function confirmDownloadZip(){showModal('📦','Télécharger ZIP','Générer un ZIP avec tous les bulletins HTML ?',[{label:'Télécharger',cls:'btn-gold',action:downloadZip},{label:'Annuler',cls:'btn-ghost',action:null}]);}
 async function downloadZip(){
   const className = normalizeClass(document.getElementById('class-select')?.value || currentTeacher?.classe || currentTeacher?.class || '');
+  const selectedTrim = document.getElementById('trimester-select')?.value || 'annuel';
+  const showTeacherName = primaryTeacherNameVisible({trimester:selectedTrim});
   if(!allBulletins.length){
     toast('Chargement des bulletins pour export ZIP...', '');
     await loadPalmares();
@@ -4360,7 +4363,7 @@ async function downloadZip(){
     b.place = i+1; // Assign place
     const mockData={rows:b.scores||[],tri:[0,0,0],totalAnnual:b.annualTotal||0,annualPct:b.annualPct||0,maxGrand:b.maxGrand||3000};
     if(b.scores)b.scores.forEach(r=>{mockData.tri[0]+=r.t1?.total||0;mockData.tri[1]+=r.t2?.total||0;mockData.tri[2]+=r.t3?.total||0;});
-    const inner=buildBulletinHtml({studentName:b.studentName,branch:b.branch,class:b.class,teacher:b.teacherName,date:b.bulletinDate,remarqueDelib:b.remarqueDelib,conduite:b.conduite,data:mockData,place:b.place,trim1Place:b.trim1Place,trim2Place:b.trim2Place,trim3Place:b.trim3Place});
+    const inner=buildBulletinHtml({studentName:b.studentName,branch:b.branch,class:b.class,teacher:b.teacherName,showTeacherName,date:b.bulletinDate,remarqueDelib:b.remarqueDelib,conduite:b.conduite,data:mockData,place:b.place,trim1Place:b.trim1Place,trim2Place:b.trim2Place,trim3Place:b.trim3Place});
     const full=`<!DOCTYPE html><html><head>
 <link rel="icon" type="image/png" sizes="32x32" href="/asset/img/logo_eden.png">
     <link rel="apple-touch-icon" href="/asset/img/logo_eden.png">
