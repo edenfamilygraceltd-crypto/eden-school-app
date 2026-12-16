@@ -14916,7 +14916,7 @@
           <div class="info-cell"><strong>DATE:</strong>${getCotMonthLabel(month)}</div>
           <div class="info-cell"><strong>CLASSE:</strong>${className}</div>
           <div class="info-cell"><strong>MATIÈRE:</strong>${subjectLabel}</div>
-          <div class="info-cell"><strong>TYPE:</strong>${type === 'TJ' ? 'Travaux Journal /50' : 'Examen /${getCotationTypeMax()}'}</div>
+          <div class="info-cell"><strong>TYPE:</strong>${type === 'TJ' ? `Travaux Journal /${getCotationTypeMax()}` : `Examen /${getCotationTypeMax()}`}</div>
           <div class="info-cell"><strong>PÉRIODE:</strong>${periodLabel}</div>
           <div class="info-cell"><strong>ANNÉE:</strong>${academicYear || '2025-2026'}</div>
         </div>
@@ -16327,7 +16327,23 @@ ensureCotationPage = function() {
       <div id="cotImportFileList" class="cot-import-list"></div>
       <div class="cot-import-actions">
         <button class="btn btn-ghost" type="button" id="cotDeleteSelectedFiles" onclick="cotDeleteSelectedImportFiles()" style="display:none;"><i class="fas fa-trash"></i> Supprimer les fichiers sélectionnés</button>
-        <button class="btn btn-blue" type="button" id="cotRunImport" onclick="importCotationExcelFiles()" disabled><i class="fas fa-upload"></i> Importer les fiches sélectionnées</button>
+        <button class="btn btn-blue" type="button" id="cotRunImport" onclick="importCotationExcelFiles()" disabled><i class="fas fa-upload"></i> Importer les fiches Excel</button>
+      </div>
+      <div style="margin-top:16px;padding-top:14px;border-top:1px solid #edf0f4;">
+        <div style="font-size:.78rem;font-weight:800;color:#334155;margin-bottom:8px;"><i class="fas fa-file-pdf" style="color:#c0392b;margin-right:6px;"></i>Importer une fiche PDF</div>
+        <p class="cot-import-help">Utilisez le PDF paysage de la fiche générée avec « Toutes matières ». Les notes détectées seront vérifiées avant leur enregistrement.</p>
+        <div class="cot-import-grid" style="grid-template-columns:minmax(260px,2fr) minmax(180px,1fr);">
+          <div class="cot-import-field">
+            <label class="f-label" for="cotImportPdfInput">Fiche de cotation remplie (.pdf)</label>
+            <input class="f-input" id="cotImportPdfInput" type="file" accept=".pdf,application/pdf">
+          </div>
+          <div class="cot-import-field">
+            <label class="f-label" for="cotImportPdfType">Type d'évaluation du PDF</label>
+            <select class="f-input" id="cotImportPdfType" onchange="cotImportPdfTypeChange(this.value)"><option value="EX">Examen</option><option value="TJ">Test</option></select>
+          </div>
+        </div>
+        <button class="btn btn-blue" type="button" id="cotRunPdfImport" onclick="importCotationPdfFile()" style="margin-top:10px;"><i class="fas fa-file-import"></i> Lire et importer le PDF</button>
+        <div id="cotPdfImportFeedback" role="status" aria-live="polite" style="font-size:.8rem;line-height:1.5;margin-top:9px;"></div>
       </div>
       <div id="cotImportFeedback" role="status" aria-live="polite"></div>
     `;
@@ -16336,6 +16352,8 @@ ensureCotationPage = function() {
     else page.appendChild(card);
     const typeSelect = card.querySelector('#cotImportType');
     if (typeSelect) typeSelect.value = cotationState.type === 'EX' ? 'EX' : 'TJ';
+    const pdfTypeSelect = card.querySelector('#cotImportPdfType');
+    if (pdfTypeSelect) pdfTypeSelect.value = cotationState.type === 'EX' ? 'EX' : 'TJ';
     renderCotImportFileList();
   };
 
@@ -16344,6 +16362,8 @@ ensureCotationPage = function() {
     const result = await _cotImportTypeToggleOriginal(type);
     const selector = document.getElementById('cotImportType');
     if (selector) selector.value = type === 'EX' ? 'EX' : 'TJ';
+    const pdfSelector = document.getElementById('cotImportPdfType');
+    if (pdfSelector) pdfSelector.value = type === 'EX' ? 'EX' : 'TJ';
     return result;
   };
 
@@ -16363,6 +16383,11 @@ ensureCotationPage = function() {
   function cotImportTypeChange(type) {
     if (type !== 'EX' && type !== 'TJ') return;
     if (String(cotationState.type) !== type) onCotTypeToggle(type);
+  }
+
+  async function cotImportPdfTypeChange(type) {
+    if (type !== 'EX' && type !== 'TJ') return;
+    if (String(cotationState.type) !== type) await onCotTypeToggle(type);
   }
 
   function cotationExcelMeta() {
@@ -16453,7 +16478,7 @@ ensureCotationPage = function() {
   }
 
   function cotNormalizeImportText(value) {
-    return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]/g,'');
+    return String(value || '').normalize('NFD').toLowerCase().replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]/g,'');
   }
 
   async function readCotationExcelFile(file) {
@@ -16559,6 +16584,182 @@ ensureCotationPage = function() {
       if (button) { button.disabled = !cotImportFiles.length; button.innerHTML = '<i class="fas fa-upload"></i> Importer les fiches sélectionnées'; }
     }
   }
+  /* ===== Import PDF OCR des fiches de cotation ===== */
+  async function ensureCotationPdfOcrLibraries() {
+    const loadScript = (id, src) => new Promise((resolve, reject) => {
+      if (document.getElementById(id)) {
+        const existing = document.getElementById(id);
+        if (existing.dataset.loaded === '1') return resolve();
+        existing.addEventListener('load', resolve, {once:true});
+        existing.addEventListener('error', () => reject(new Error('Impossible de charger ' + id)), {once:true});
+        return;
+      }
+      const script = document.createElement('script');
+      script.id = id; script.src = src; script.onload = () => { script.dataset.loaded = '1'; resolve(); };
+      script.onerror = () => reject(new Error('Bibliothèque PDF/OCR indisponible. Vérifiez votre connexion Internet.'));
+      document.head.appendChild(script);
+    });
+    if (!window.pdfjsLib) await loadScript('eden-pdfjs-lib','https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js');
+    if (!window.Tesseract) await loadScript('eden-tesseract-lib','https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js');
+    if (!window.pdfjsLib || !window.Tesseract) throw new Error('Les outils de lecture PDF ne sont pas disponibles.');
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  }
+
+  function cotPdfNormalizeName(value) {
+    return String(value || '').normalize('NFD').toLowerCase().replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]/g,'');
+  }
+
+  function cotPdfEditDistance(a,b) {
+    const row = Array.from({length:b.length+1},(_,i)=>i);
+    for (let i=1;i<=a.length;i++) {
+      let prev=row[0]; row[0]=i;
+      for (let j=1;j<=b.length;j++) {
+        const old=row[j];
+        row[j]=Math.min(row[j]+1,row[j-1]+1,prev+(a[i-1]===b[j-1]?0:1));
+        prev=old;
+      }
+    }
+    return row[b.length];
+  }
+
+  function cotPdfResolveStudent(ocrName,className) {
+    const target = cotPdfNormalizeName(ocrName);
+    const candidates = (allStudents || []).filter(st =>
+      areClassesCompatible(st.classes || st.classe || st.class || '', [className]) &&
+      (!currentTeacher || isStudentMatch(st,currentTeacher))
+    );
+    const exact = candidates.filter(st => cotPdfNormalizeName(buildStudentDisplayName(st)) === target);
+    if (exact.length === 1) return exact[0];
+    if (exact.length > 1) throw new Error('Nom en double dans la classe : ' + ocrName + '. Importation arrêtée pour éviter d’attribuer les notes au mauvais élève.');
+    const ranked = candidates.map(st => {
+      const name = cotPdfNormalizeName(buildStudentDisplayName(st));
+      return {st,score:1-(cotPdfEditDistance(target,name)/Math.max(1,target.length,name.length))};
+    }).sort((a,b)=>b.score-a.score);
+    if (ranked.length && ranked[0].score >= .90 && (!ranked[1] || ranked[0].score-ranked[1].score >= .08)) return ranked[0].st;
+    throw new Error('Élève non reconnu avec certitude dans le PDF : « ' + ocrName + ' ». Vérifiez son nom dans la liste de la classe. Aucun enregistrement n’a été effectué.');
+  }
+
+  async function cotPdfReadRows(file, feedback) {
+    const bytes = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({data:bytes}).promise;
+    const worker = await Tesseract.createWorker('eng');
+    const rows = [];
+    try {
+      for (let pageNo=1; pageNo<=pdf.numPages; pageNo++) {
+        if (feedback) feedback.textContent = 'Lecture OCR de la page ' + pageNo + '/' + pdf.numPages + '…';
+        const page = await pdf.getPage(pageNo);
+        const viewport = page.getViewport({scale:2.5});
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
+        await page.render({canvasContext:canvas.getContext('2d'),viewport}).promise;
+        const result = await worker.recognize(canvas);
+        const words = (result.data.words || []).filter(w => Number(w.confidence || 0) >= 25 && w.text);
+        const sorted = words.map(w => ({text:String(w.text).trim(),x:(w.bbox.x0+w.bbox.x1)/2,y:(w.bbox.y0+w.bbox.y1)/2}))
+          .sort((a,b)=>a.y-b.y || a.x-b.x);
+        const lines = [];
+        const tolerance = Math.max(10,canvas.height*.012);
+        sorted.forEach(word => {
+          let line = lines.find(item => Math.abs(item.y-word.y) <= tolerance);
+          if (!line) { line={y:word.y,words:[]}; lines.push(line); }
+          line.words.push(word); line.y=line.words.reduce((sum,w)=>sum+w.y,0)/line.words.length;
+        });
+        lines.forEach(line => {
+          const name = line.words.filter(w => w.x/canvas.width >= .055 && w.x/canvas.width <= .215)
+            .sort((a,b)=>a.x-b.x).map(w=>w.text).join(' ').replace(/[^A-Za-zÀ-ÿ' -]/g,' ').trim();
+          const numeric = line.words.filter(w => {
+            const x=w.x/canvas.width;
+            return x>=.26 && x<=.89 && /^\d{1,3}(?:[.,]\d+)?$/.test(w.text.replace(/[Oo]/g,'0'));
+          }).sort((a,b)=>a.x-b.x).map(w=>Number(w.text.replace(/[Oo]/g,'0').replace(',','.')));
+          if (name.length>=4 && numeric.length>=20) rows.push({page:pageNo,name,scores:numeric.slice(0,20)});
+        });
+      }
+    } finally { await worker.terminate(); }
+    if (!rows.length) throw new Error('Aucune ligne d’élève reconnue. Utilisez le PDF de cotation Eden généré en format paysage, avec les noms et les notes bien visibles.');
+    return rows;
+  }
+
+  async function importCotationPdfFile() {
+    const input=document.getElementById('cotImportPdfInput');
+    const feedback=document.getElementById('cotPdfImportFeedback');
+    const button=document.getElementById('cotRunPdfImport');
+    const file=input?.files?.[0];
+    if (!file) { toast('Sélectionnez d’abord un fichier PDF.','warn'); return; }
+    if (!/\.pdf$/i.test(file.name)) { toast('Le fichier sélectionné doit être un PDF.','err'); return; }
+    const setFeedback=(message,color='#475569')=>{if(feedback){feedback.style.color=color;feedback.textContent=message;}};
+    try {
+      if (button) {button.disabled=true;button.innerHTML='<i class="fas fa-spinner fa-spin"></i> Lecture du PDF…';}
+      await ensureCotationPdfOcrLibraries();
+      const className=String(cotationState.className || document.getElementById('cotClassDisplay')?.value || '').trim();
+      const trimester=String(cotationState.trimestre || document.getElementById('cotTrimestre')?.value || '1');
+      const type=document.getElementById('cotImportPdfType')?.value || 'EX';
+      if (!className) throw new Error('Aucune classe sélectionnée dans Eden Smart.');
+      if (type !== 'EX' && type !== 'TJ') throw new Error('Type de cotation invalide.');
+      if (String(cotationState.type) !== type) await onCotTypeToggle(type);
+      const detectedRows=await cotPdfReadRows(file,feedback);
+      const records=detectedRows.map(row=>{
+        const student=cotPdfResolveStudent(row.name,className);
+        return {studentId:String(student._id || student.id),studentName:buildStudentDisplayName(student),scores:row.scores,page:row.page};
+      });
+      const subjectList=Object.entries(COTATION_SUBJECTS).map(([key,cfg])=>({key,label:cfg.label,subBranches:cfg.subBranches}));
+      const menu=subjectList.map((s,i)=>(i+1)+'. '+s.label+' ('+s.subBranches.length+' colonnes)').join('\n');
+      const choice=prompt('PDF lu : '+records.length+' élève(s) reconnu(s), classe '+className+'.\n\nChoisissez les matières à importer en saisissant leurs numéros séparés par des virgules, ou ALL pour toutes :\n\n'+menu,'ALL');
+      if (choice===null) {setFeedback('Importation annulée.');return;}
+      let selected;
+      if (choice.trim().toUpperCase()==='ALL') selected=subjectList;
+      else {
+        const indexes=choice.split(/[,; ]+/).filter(Boolean).map(Number);
+        if (!indexes.length || indexes.some(n=>!Number.isInteger(n)||n<1||n>subjectList.length)) throw new Error('Sélection invalide. Saisissez les numéros des matières, par exemple 1,3,5, ou ALL.');
+        selected=[...new Set(indexes)].map(n=>subjectList[n-1]);
+      }
+      const getPdfSubjectMax = subject => type === 'EX' ? getCotationSubjectSchoolMax(subject) : 100;
+      // Les colonnes du PDF Eden sont dans le même ordre que COTATION_SUBJECTS.
+      const allColumns=[];
+      subjectList.forEach(subject=>subject.subBranches.forEach(sub=>{
+        const total=getPdfSubjectMax(subject.key);
+        const override=cotationState.exerciseConfig?.[subject.key]?.[normalizeSubjectKey(sub)];
+        allColumns.push({subject:subject.key,sub,max:Number(override ?? total/subject.subBranches.length)});
+      }));
+      const selectedKeys=new Set(selected.map(s=>s.key));
+      const updatesBySubject=new Map();
+      let importedCells=0;
+      records.forEach(record=>{
+        allColumns.forEach((column,index)=>{
+          if (!selectedKeys.has(column.subject)) return;
+          const score=Number(record.scores[index]);
+          if (!Number.isFinite(score)||score<0||score>column.max) throw new Error('Note hors barème : '+record.studentName+' / '+column.sub+' = '+score+' (maximum '+column.max+').');
+          if (!updatesBySubject.has(column.subject)) updatesBySubject.set(column.subject,{});
+          updatesBySubject.get(column.subject)['entries/'+record.studentId+'/'+normalizeSubjectKey(column.sub)]={score,savedAt:Date.now(),savedBy:getCurrentTeacherUid(),importedFrom:file.name};
+          importedCells++;
+        });
+      });
+      const preview=records.slice(0,6).map(r=>r.studentName+' : '+r.scores.length+' notes détectées').join('\n');
+      const summary='Fichier : '+file.name+'\nClasse : '+className+'\nTrimestre : '+trimester+'\nType : '+(type==='EX'?'Examen':'Test')+'\nÉlèves reconnus : '+records.length+'\nMatières : '+selected.map(s=>s.label).join(', ')+'\nNotes à enregistrer : '+importedCells+'\n\n'+preview+'\n\nLes cellules importées remplaceront les notes déjà présentes. Confirmer l’enregistrement dans Firebase ?';
+      if (!confirm(summary)) {setFeedback('Importation annulée avant enregistrement.');return;}
+      let saved=0;
+      for (const subject of selected) {
+        const entries=updatesBySubject.get(subject.key);
+        if (!entries) continue;
+        const assessmentId=type==='EX'?'exam':(cotationState.assessmentId || 'test_1');
+        const path=getCotationV2AssessmentPath(className,subject.key,trimester,type,assessmentId);
+        const subjectMax=getPdfSubjectMax(subject.key);
+        const payload={...entries,label:type==='EX'?'Examen du trimestre':getCotationCurrentAssessment().label,class:className,subject:subject.key,trimester,type,teacherId:getCurrentTeacherUid(),teacherName:currentTeacher?.name || '',branch:getCurrentTeacherBranchNormalized(),maxScore:subjectMax,subjectMaxScore:getCotationSubjectSchoolMax(subject.key),exerciseConfig:Object.fromEntries(subject.subBranches.map(sub=>[normalizeSubjectKey(sub),Number(cotationState.exerciseConfig?.[subject.key]?.[normalizeSubjectKey(sub)] ?? (subjectMax/subject.subBranches.length))])),updatedAt:Date.now()};
+        await db.ref(path).update(payload);
+        saved+=Object.keys(entries).length;
+      }
+      await loadCotationAssessments();
+      await loadAndRenderCotationTable();
+      setFeedback('Importation PDF réussie : '+records.length+' élève(s), '+selected.length+' matière(s), '+saved+' note(s) enregistrée(s) dans Firebase.','#15803d');
+      toast(saved+' note(s) importée(s) depuis le PDF.','ok');
+      input.value='';
+    } catch(e) {
+      setFeedback(e.message || 'Erreur pendant la lecture du PDF.','#b91c1c');
+      toast(e.message || 'Importation PDF impossible.','err');
+    } finally {
+      if(button){button.disabled=false;button.innerHTML='<i class="fas fa-file-import"></i> Lire et importer le PDF';}
+    }
+  }
+  /* ===== Fin import PDF OCR ===== */
+
   /* ===== Fin import / export cotation ===== */
 
   </script>
