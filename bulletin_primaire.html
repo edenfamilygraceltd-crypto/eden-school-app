@@ -1380,16 +1380,16 @@ function parsePlaceValue(raw){
 }
 function parseClasses(raw){if(Array.isArray(raw))return raw.map(v=>normalize(v)).filter(Boolean);return(raw||'').toString().split(',').map(v=>normalize(v)).filter(Boolean);}
 function teacherName(t){return(t?.name||`${t?.firstName||''} ${t?.lastName||''}`.trim()||'Enseignant').trim();}
-// Function to truncate to 1 decimal place without rounding and use period as decimal separator
+// Format bulletin numbers to exactly 3 decimal places and remove floating-point noise.
 function formatDecimal(num) {
-  if (typeof num !== 'number' || isNaN(num)) return '0.0';
-  // Truncate to 1 decimal place (floor the number multiplied by 10, then divide by 10)
-  const truncated = Math.floor(num * 10) / 10;
-  // Convert to string with period as decimal separator
-  return truncated.toString().replace(',', '.');
+  const numeric = Number(num);
+  if (!Number.isFinite(numeric)) return '0.000';
+  return numeric.toFixed(3).replace(',', '.');
 }
 function roundDecimal(num) {
-  return Math.round((Number(num) || 0) * 10) / 10;
+  const numeric = Number(num);
+  if (!Number.isFinite(numeric)) return 0;
+  return Math.round((numeric + Number.EPSILON) * 1000) / 1000;
 }
 function grade(p){if(p>=80)return'D1';if(p>=75)return'C2';if(p>=70)return'C3';if(p>=60)return'C4';if(p>=55)return'C5';if(p>=50)return'P6';if(p>=45)return'P7';if(p>=40)return'P8';return'P9';}
 function getSchoolYear(){const d=new Date();const y=d.getFullYear();const start=d.getMonth()>=8?y:y-1;return start+'–'+(start+1);}
@@ -2243,8 +2243,8 @@ function recalculate(){
 
   const total = tri.reduce((a,b)=>a+b,0);
   const pct = grandMax ? formatDecimal(total / grandMax * 100) : '';
-  document.getElementById('disp-total').textContent = total;
-  document.getElementById('disp-pct').textContent = total ? pct + '%' : '0%';
+  document.getElementById('disp-total').textContent = formatDecimal(total);
+  document.getElementById('disp-pct').textContent = total ? pct + '%' : '0.000%';
   document.getElementById('disp-grade').textContent = total ? grade(parseFloat(pct)) : '—';
   // MAJ des libellés "Total" / "Max"
   const maxLblEl = document.getElementById('disp-max-lbl');
@@ -2337,7 +2337,7 @@ function buildSummary(){
     ['Enseignant',document.getElementById('teacher-name').value||'—'],
     ['Trimestre actif',activePeriod],
     ['Total',s.totalAnnual+' / '+(s.maxGrand||maxShown)],
-    ['Pourcentage',s.annualPct+'%'],
+    ['Pourcentage',formatDecimal(s.annualPct)+'%'],
     ['Grade',grade(s.annualPct)],
     ['Conduite',document.getElementById('conduite-val').value||'—'],
     ['Remarque en délibération',document.getElementById('remarque-delib').value||'—']
@@ -2715,7 +2715,7 @@ function buildBulletinHtml(b) {
       <td>${r.t1.test||''}</td><td>${r.t1.ex||''}</td><td>${r.t1.total ? formatDecimal(r.t1.total) : ''}</td>
       <td>${r.t2.test||''}</td><td>${r.t2.ex||''}</td><td>${r.t2.total ? formatDecimal(r.t2.total) : ''}</td>
       <td>${r.t3.test||''}</td><td>${r.t3.ex||''}</td><td>${r.t3.total ? formatDecimal(r.t3.total) : ''}</td>
-      <td>${r.annualMax}</td><td>${r.annualTotal ? formatDecimal(r.annualTotal) : ''}</td><td>${r.annualTotal?r.annualPct+'%':''}</td>
+      <td>${r.annualMax}</td><td>${r.annualTotal ? formatDecimal(r.annualTotal) : ''}</td><td>${r.annualTotal?formatDecimal(r.annualPct)+'%':''}</td>
     </tr>`).join('');
 
   const grandPct = d.totalAnnual ? d.annualPct+'%' : '';
@@ -3434,7 +3434,7 @@ ${bulletinCSS}
           <td colspan="3" style="font-weight:900;background:#fffbe6;">${trim1Pct ? trim1Pct + '%' : '—'}</td>
           <td colspan="3" style="font-weight:900;background:#fffbe6;">${trim2Pct ? trim2Pct + '%' : '—'}</td>
           <td colspan="3" style="font-weight:900;background:#fffbe6;">${trim3Pct ? trim3Pct + '%' : '—'}</td>
-          <td colspan="3" style="font-weight:900;background:#e8f5e9;">${d.totalAnnual ? d.annualPct + '%' : '—'}</td>
+          <td colspan="3" style="font-weight:900;background:#e8f5e9;">${d.totalAnnual ? formatDecimal(d.annualPct) + '%' : '—'}</td>
         </tr>
         <tr class="pct-row">
           <td colspan="4" style="text-align:left;padding-left:2mm;font-weight:900;font-size:6pt;">PLACE</td>
@@ -3723,7 +3723,7 @@ async function loadPalmares(){
       <td>${s.class}</td>
       <td>${s.branch}</td>
       <td>${formatDecimal(s.total)} ${selectedTrim === 'annuel' ? '/ 1000 (annuel)' : '/ 1000'}</td>
-      <td>${s.percentage}%</td>
+      <td>${formatDecimal(s.percentage)}%</td>
       <td>${s.grade}</td>
       <td>${s.conduct}</td>
       <td class="palmares-actions">
@@ -4150,25 +4150,25 @@ function displayAnnualData(annualData, allClassStudents = []) {
         <div style="text-align: center; padding: 10px; background: rgba(255,255,255,.05); border-radius: 8px;">
           <div style="font-size: 12px; color: rgba(255,255,255,.6); margin-bottom: 5px;">Trimestre 1</div>
           <div style="font-size: 18px; font-weight: bold; color: var(--gold);">${formatDecimal(annualData.trimestre1.total)}/1000</div>
-          <div style="font-size: 14px; color: rgba(255,255,255,.8);">Pourcentage: ${annualData.trimestre1.percentage}%</div>
+          <div style="font-size: 14px; color: rgba(255,255,255,.8);">Pourcentage: ${formatDecimal(annualData.trimestre1.percentage)}%</div>
           <div style="font-size: 12px; color: rgba(255,255,255,.7); margin-top:6px;">Rang: ${annualData.trimestre1.place}</div>
         </div>
         <div style="text-align: center; padding: 10px; background: rgba(255,255,255,.05); border-radius: 8px;">
           <div style="font-size: 12px; color: rgba(255,255,255,.6); margin-bottom: 5px;">Trimestre 2</div>
           <div style="font-size: 18px; font-weight: bold; color: var(--gold);">${formatDecimal(annualData.trimestre2.total)}/1000</div>
-          <div style="font-size: 14px; color: rgba(255,255,255,.8);">Pourcentage: ${annualData.trimestre2.percentage}%</div>
+          <div style="font-size: 14px; color: rgba(255,255,255,.8);">Pourcentage: ${formatDecimal(annualData.trimestre2.percentage)}%</div>
           <div style="font-size: 12px; color: rgba(255,255,255,.7); margin-top:6px;">Rang: ${annualData.trimestre2.place}</div>
         </div>
         <div style="text-align: center; padding: 10px; background: rgba(255,255,255,.05); border-radius: 8px;">
           <div style="font-size: 12px; color: rgba(255,255,255,.6); margin-bottom: 5px;">Trimestre 3</div>
           <div style="font-size: 18px; font-weight: bold; color: var(--gold);">${formatDecimal(annualData.trimestre3.total)}/1000</div>
-          <div style="font-size: 14px; color: rgba(255,255,255,.8);">Pourcentage: ${annualData.trimestre3.percentage}%</div>
+          <div style="font-size: 14px; color: rgba(255,255,255,.8);">Pourcentage: ${formatDecimal(annualData.trimestre3.percentage)}%</div>
           <div style="font-size: 12px; color: rgba(255,255,255,.7); margin-top:6px;">Rang: ${annualData.trimestre3.place}</div>
         </div>
         <div style="text-align: center; padding: 10px; background: linear-gradient(135deg, rgba(200,168,75,.2), rgba(200,168,75,.1)); border-radius: 8px; border: 2px solid var(--gold);">
           <div style="font-size: 12px; color: rgba(255,255,255,.6); margin-bottom: 5px;">TOTAL ANNUEL</div>
           <div style="font-size: 24px; font-weight: bold; color: var(--gold);">${formatDecimal(Number(annualData.annuel.total))}/3000</div>
-          <div style="font-size: 16px; color: rgba(255,255,255,.9);">${annualData.annuel.percentage}%</div>
+          <div style="font-size: 16px; color: rgba(255,255,255,.9);">${formatDecimal(annualData.annuel.percentage)}%</div>
           <div style="font-size: 12px; color: rgba(255,255,255,.7); margin-top: 5px;">Moyenne: ${formatDecimal(Number(annualData.annuel.average))}</div>
           <div style="font-size: 12px; color: rgba(255,255,255,.7); margin-top: 5px;">Rang: ${annualData.place || annualData.rank || 'N/A'}</div>
         </div>
@@ -4198,7 +4198,7 @@ function displayAnnualData(annualData, allClassStudents = []) {
                   <td style="padding: 8px; text-align: center; font-weight: bold; color: ${student.studentId === annualData.studentId ? 'rgba(200,168,75,1)' : 'rgba(255,255,255,.8)'};">${student.rank}</td>
                   <td style="padding: 8px; color: ${student.studentId === annualData.studentId ? 'rgba(200,168,75,1)' : 'rgba(255,255,255,.8)'}; font-weight: ${student.studentId === annualData.studentId ? 'bold' : 'normal'};">${student.studentName}</td>
                   <td style="padding: 8px; text-align: center; color: ${student.studentId === annualData.studentId ? 'rgba(200,168,75,1)' : 'rgba(255,255,255,.8)'};">${formatDecimal(Number(student.annuel.total))}</td>
-                  <td style="padding: 8px; text-align: center; color: ${student.studentId === annualData.studentId ? 'rgba(200,168,75,1)' : 'rgba(255,255,255,.8)'};">${student.annuel.percentage}%</td>
+                  <td style="padding: 8px; text-align: center; color: ${student.studentId === annualData.studentId ? 'rgba(200,168,75,1)' : 'rgba(255,255,255,.8)'};">${formatDecimal(student.annuel.percentage)}%</td>
                 </tr>
               `).join('')}
             </tbody>
