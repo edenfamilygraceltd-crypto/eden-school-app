@@ -4826,22 +4826,7 @@
     console.log('🔎 getAccessibleStudents teacherClasses raw:', teacherClasses);
     console.log('🔎 getAccessibleStudents teacherClasses normalized:', teacherClassesNormalized);
 
-    if (!teacherClassesNormalized.length) {
-      console.warn('⚠️ getAccessibleStudents: teacherClasses vide/invalid -> aucun élève accessible');
-      return [];
-    }
-
     let result = students.filter(s => isStudentMatch(s, currentTeacher, teacherClassesNormalized));
-
-    // Fallback for Firebase edge-cases where branch is missing on some student records.
-    if (!result.length) {
-      console.warn('⚠️ getAccessibleStudents: aucun résultat, fallback activé (classe seulement)');
-      result = students.filter(s => {
-        const cls = (s.classes || s.classe || '').toString().trim();
-        return areClassesCompatible(cls, teacherClassesNormalized);
-      });
-      console.log('🔁 Fallback result count:', result.length);
-    }
 
     console.log('🔍 Total students checked:', students.length);
     console.log('✅ Filtered students:', result.length);
@@ -4903,8 +4888,8 @@
     if (!teacherBranch) {
       // Teacher has no branch configured → accept all
       branchMatch = true;
-    } else if (!studentBranchRaw) {
-      // Student has no branch field in Firebase → accept, rely on class filter
+    } else if (!studentBranch) {
+      // No student branch could be inferred; rely on class or explicit assignment.
       branchMatch = true;
     } else {
       branchMatch = studentBranch === teacherBranch;
@@ -4948,9 +4933,11 @@
     if (studentTeacherIds.length > 0 && !teacherIdMatch) reasons.push('teacherId explicite différent');
 
     let finalMatch;
-    // Requirement: only students whose class is included in teacherClasses.
-    // If a student is explicitly assigned to another teacher, reject.
-    finalMatch = teacherHasClasses && classMatch && branchMatch && (teacherIdMatch || studentTeacherIds.length === 0);
+    // Explicit Secretary assignments are authoritative; otherwise use class assignment.
+    finalMatch = branchMatch && (
+      teacherIdMatch ||
+      (teacherHasClasses && classMatch && studentTeacherIds.length === 0)
+    );
 
     console.log('👨‍🏫 Student match debug:', {
       studentName: student.name || `${student.firstName || ''} ${student.lastName || ''}`.trim() || '—',
@@ -10083,6 +10070,11 @@
 
         const studentSnapshot = await db.ref('students/' + studentId).once('value');
         const student = studentSnapshot.exists() ? { id: studentId, ...studentSnapshot.val() } : studentFallback;
+        const cotationBulletins = await mergeCotationScoresIntoBulletins(
+          bundle.representative,
+          student,
+          bundle.allStudentBulletins
+        );
 
         const printArea = document.getElementById('printArea');
         if (!printArea) {
@@ -10092,7 +10084,7 @@
 
         if (!isReusePreview) {
           if (type === 'academic') {
-            printArea.innerHTML = generateA4BulletinHTML(bundle.representative, student, bundle.allStudentBulletins);
+            printArea.innerHTML = generateA4BulletinHTML(bundle.representative, student, cotationBulletins);
           } else {
             await loadBulletinConduite(bundle.representative, student);
           }
@@ -10546,10 +10538,18 @@
 
         try {
           const fullBulletin = { ...bulletin };
-          const allStudentBulletins = fullBulletin._allStudentBulletins || {};
+          const allStudentBulletins = await mergeCotationScoresIntoBulletins(
+            fullBulletin,
+            student,
+            fullBulletin._allStudentBulletins || {}
+          );
+          fullBulletin._allStudentBulletins = allStudentBulletins;
           console.log('✅ Loaded full bulletin with skills:', fullBulletin.skills ? Object.keys(fullBulletin.skills).length + ' subjects' : 'No skills');
 
           fullBulletin.skills = convertSkillPointsToGrades(fullBulletin.skills);
+          Object.values(allStudentBulletins).forEach(termBulletin => {
+            if (termBulletin) termBulletin.skills = convertSkillPointsToGrades(termBulletin.skills);
+          });
 
           const studentName = (fullBulletin.studentName || student.name || 'eleve_inconnu').trim();
 
@@ -10947,6 +10947,8 @@
     } catch (error) {
       console.warn(`⚠️ Could not load student bulletins:`, error);
     }
+
+    Object.assign(allStudentBulletins, await mergeCotationScoresIntoBulletins(bulletin, student, allStudentBulletins));
 
     // Academic data - subjects
     if (elements.bulSubjectsBody) {
@@ -14914,7 +14916,7 @@
           <div class="info-cell"><strong>DATE:</strong>${getCotMonthLabel(month)}</div>
           <div class="info-cell"><strong>CLASSE:</strong>${className}</div>
           <div class="info-cell"><strong>MATIÈRE:</strong>${subjectLabel}</div>
-          <div class="info-cell"><strong>TYPE:</strong>${type === 'TJ' ? 'Travaux Journal /50' : 'Examen /${getCotationTypeMax()}'}</div>
+          <div class="info-cell"><strong>TYPE:</strong>${type === 'TJ' ? `Travaux Journal /${getCotationTypeMax()}` : `Examen /${getCotationTypeMax()}`}</div>
           <div class="info-cell"><strong>PÉRIODE:</strong>${periodLabel}</div>
           <div class="info-cell"><strong>ANNÉE:</strong>${academicYear || '2025-2026'}</div>
         </div>
@@ -15439,6 +15441,45 @@ async function getStudentCotationScores(student, trimester) {
     }
   }
   return out;
+}
+async function mergeCotationScoresIntoBulletins(bulletin, student, bulletins = {}) {
+  if (!bulletin || !student) return bulletins;
+
+  const merged = { ...bulletins };
+  const rawTrimester = String(
+    bulletin._virtualTrimester || bulletin.trimester || bulletin.trimestre || bulletin._resolvedTrimester || "1"
+  ).toUpperCase();
+  const storedTrimesters = Object.keys(merged).filter(tri => ["1", "2", "3"].includes(String(tri)));
+  const trimesters = rawTrimester === "BN"
+    ? ["1", "2", "3"]
+    : rawTrimester === "ALL" || /^\d\+\d(\+\d)?$/.test(rawTrimester)
+      ? (storedTrimesters.length ? storedTrimesters : ["1", "2", "3"])
+      : (["1", "2", "3"].includes(rawTrimester) ? [rawTrimester] : []);
+
+  for (const trimester of trimesters) {
+    const scores = await getStudentCotationScores(student, trimester);
+    const availableSubjects = Object.entries(scores).filter(([, values]) =>
+      values && (values.tj !== null || values.ex !== null)
+    );
+    if (!availableSubjects.length) continue;
+
+    const target = merged[trimester] || (rawTrimester === trimester ? bulletin : null) || {};
+    const skills = { ...(target.skills || {}) };
+    availableSubjects.forEach(([subject, values]) => {
+      const current = skills[subject] && typeof skills[subject] === "object" ? skills[subject] : {};
+      const next = { ...current };
+      if ((next.tj === undefined || next.tj === null || next.tj === "") && values.tj !== null) {
+        next.tj = Number(values.tj.toFixed(2));
+      }
+      if ((next.ex === undefined || next.ex === null || next.ex === "") && values.ex !== null) {
+        next.ex = Number(values.ex.toFixed(2));
+      }
+      skills[subject] = next;
+    });
+    merged[trimester] = { ...target, trimester, skills };
+  }
+
+  return merged;
 }
 async function verifySelectedStudentCotation(force) {
   if (!selectedStudent) return { missing: [], found: {} };
@@ -16227,6 +16268,500 @@ ensureCotationPage = function() {
       if (!e.target.closest('#addStuModal') && !e.target.closest('[onclick="showAddStudentModal()"]')) {}
     });
   });
+
+  /* ===== Import / export de fiches de cotation Excel ===== */
+  let cotImportFiles = [];
+  let cotImportPreview = [];
+
+  const _ensureCotationPageWithImport = ensureCotationPage;
+  ensureCotationPage = function() {
+    _ensureCotationPageWithImport();
+    const page = document.getElementById('page-cotation');
+    if (!page || document.getElementById('cotImportCard')) return;
+    const card = document.createElement('div');
+    card.className = 'card cot-import-card';
+    card.id = 'cotImportCard';
+    card.style.cssText = 'padding:18px 20px;margin:14px 0;border:1px solid #e5eaf1;border-left:4px solid #c9a227;border-radius:14px;box-shadow:0 5px 18px rgba(15,61,114,.06);';
+    card.innerHTML = `
+      <style>
+        #cotImportCard .cot-import-title{display:flex;align-items:center;gap:9px;color:#0f3d72;font-size:1rem;font-weight:800;margin-bottom:6px}
+        #cotImportCard .cot-import-title i{width:30px;height:30px;display:grid;place-items:center;border-radius:9px;background:#eef4fb;color:#1a5ca8}
+        #cotImportCard .cot-import-help{font-size:.8rem;line-height:1.55;color:var(--txt-lt);margin:0 0 16px}
+        #cotImportCard .cot-import-grid{display:grid;grid-template-columns:minmax(145px,.65fr) minmax(220px,1fr) minmax(260px,2fr);gap:12px;align-items:end}
+        #cotImportCard .cot-import-field{min-width:0}
+        #cotImportCard .cot-import-field .f-label{display:block;margin:0 0 6px;font-size:.72rem;font-weight:800;letter-spacing:.04em;color:#526174;text-transform:uppercase}
+        #cotImportCard .cot-import-field .f-input{width:100%;min-height:44px;box-sizing:border-box;border:1px solid #dce3ec;border-radius:9px;background:#fff;padding:9px 11px}
+        #cotImportCard .cot-import-download{width:100%;min-height:44px;justify-content:center;white-space:normal}
+        #cotImportCard #cotImportFileInput{font-size:.78rem;padding:7px}
+        #cotImportCard #cotImportFileInput::file-selector-button{border:0;border-radius:6px;background:#eef4fb;color:#174b80;font-weight:700;padding:7px 10px;margin-right:9px;cursor:pointer}
+        #cotImportCard .cot-import-list{margin-top:12px;display:grid;gap:6px}
+        #cotImportCard .cot-import-file-row{display:flex;align-items:center;gap:9px;padding:9px 11px;border:1px solid #e5eaf1;border-radius:9px;background:#f8fafc;font-size:.78rem}
+        #cotImportCard .cot-import-file-row .cot-import-file-name{flex:1;min-width:0;overflow-wrap:anywhere;color:#334155}
+        #cotImportCard .cot-import-file-row .cot-import-file-size{color:#64748b;white-space:nowrap;font-size:.72rem}
+        #cotImportCard .cot-import-empty{padding:10px 12px;border:1px dashed #d8e0ea;border-radius:9px;color:#7b8797;background:#fbfcfe;font-size:.76rem}
+        #cotImportCard .cot-import-actions{display:flex;gap:9px;flex-wrap:wrap;align-items:center;margin-top:13px;padding-top:12px;border-top:1px solid #edf0f4}
+        #cotImportCard .cot-import-actions .btn{min-height:40px}
+        #cotImportCard #cotRunImport:disabled{opacity:.5;cursor:not-allowed;filter:grayscale(.2)}
+        #cotImportCard #cotImportFeedback{font-size:.8rem;line-height:1.5;margin-top:10px}
+        @media(max-width:720px){#cotImportCard .cot-import-grid{grid-template-columns:1fr 1fr}#cotImportCard .cot-import-file-field{grid-column:1/-1}}
+        @media(max-width:480px){#cotImportCard{padding:14px!important}#cotImportCard .cot-import-grid{grid-template-columns:1fr}#cotImportCard .cot-import-file-field{grid-column:auto}#cotImportCard .cot-import-actions{flex-direction:column;align-items:stretch}#cotImportCard .cot-import-actions .btn{width:100%;justify-content:center}}
+      </style>
+      <div class="cot-import-title"><i class="fas fa-file-import"></i><span>Importer une fiche de cotation remplie</span></div>
+      <p class="cot-import-help">Téléchargez le modèle Excel, complétez les points des élèves, puis sélectionnez le fichier rempli. Les notes seront enregistrées dans Firebase après vérification.</p>
+      <div class="cot-import-grid">
+        <div class="cot-import-field">
+          <label class="f-label" for="cotImportType">Type d'évaluation</label>
+          <select class="f-input" id="cotImportType" onchange="cotImportTypeChange(this.value)">
+            <option value="EX">Examen</option><option value="TJ">Test</option>
+          </select>
+        </div>
+        <div class="cot-import-field">
+          <label class="f-label">Modèle à remplir</label>
+          <button class="btn btn-gold cot-import-download" type="button" onclick="downloadCotationExcelTemplate()"><i class="fas fa-file-excel"></i> Télécharger le modèle Excel</button>
+        </div>
+        <div class="cot-import-field cot-import-file-field">
+          <label class="f-label" for="cotImportFileInput">Fiche remplie (.xlsx, .xls)</label>
+          <input class="f-input" id="cotImportFileInput" type="file" accept=".xlsx,.xls" multiple onchange="cotQueueImportFiles(this.files)">
+        </div>
+      </div>
+      <div id="cotImportFileList" class="cot-import-list"></div>
+      <div class="cot-import-actions">
+        <button class="btn btn-ghost" type="button" id="cotDeleteSelectedFiles" onclick="cotDeleteSelectedImportFiles()" style="display:none;"><i class="fas fa-trash"></i> Supprimer les fichiers sélectionnés</button>
+        <button class="btn btn-blue" type="button" id="cotRunImport" onclick="importCotationExcelFiles()" disabled><i class="fas fa-upload"></i> Importer les fiches Excel</button>
+      </div>
+      <div style="margin-top:16px;padding-top:14px;border-top:1px solid #edf0f4;">
+        <div style="font-size:.78rem;font-weight:800;color:#334155;margin-bottom:8px;"><i class="fas fa-file-pdf" style="color:#c0392b;margin-right:6px;"></i>Importer une fiche PDF</div>
+        <p class="cot-import-help">Utilisez le PDF paysage de la fiche générée avec « Toutes matières ». Les notes détectées seront vérifiées avant leur enregistrement.</p>
+        <div class="cot-import-grid" style="grid-template-columns:minmax(260px,2fr) minmax(180px,1fr);">
+          <div class="cot-import-field">
+            <label class="f-label" for="cotImportPdfInput">Fiche de cotation remplie (.pdf)</label>
+            <input class="f-input" id="cotImportPdfInput" type="file" accept=".pdf,application/pdf">
+          </div>
+          <div class="cot-import-field">
+            <label class="f-label" for="cotImportPdfType">Type d'évaluation du PDF</label>
+            <select class="f-input" id="cotImportPdfType" onchange="cotImportPdfTypeChange(this.value)"><option value="EX">Examen</option><option value="TJ">Test</option></select>
+          </div>
+        </div>
+        <button class="btn btn-blue" type="button" id="cotRunPdfImport" onclick="importCotationPdfFile()" style="margin-top:10px;"><i class="fas fa-file-import"></i> Lire et importer le PDF</button>
+        <div id="cotPdfImportFeedback" role="status" aria-live="polite" style="font-size:.8rem;line-height:1.5;margin-top:9px;"></div>
+      </div>
+      <div id="cotImportFeedback" role="status" aria-live="polite"></div>
+    `;
+    const anchor = page.querySelector('.card');
+    if (anchor) anchor.insertAdjacentElement('afterend', card);
+    else page.appendChild(card);
+    const typeSelect = card.querySelector('#cotImportType');
+    if (typeSelect) typeSelect.value = cotationState.type === 'EX' ? 'EX' : 'TJ';
+    const pdfTypeSelect = card.querySelector('#cotImportPdfType');
+    if (pdfTypeSelect) pdfTypeSelect.value = cotationState.type === 'EX' ? 'EX' : 'TJ';
+    renderCotImportFileList();
+  };
+
+  const _cotImportTypeToggleOriginal = onCotTypeToggle;
+  onCotTypeToggle = async function(type) {
+    const result = await _cotImportTypeToggleOriginal(type);
+    const selector = document.getElementById('cotImportType');
+    if (selector) selector.value = type === 'EX' ? 'EX' : 'TJ';
+    const pdfSelector = document.getElementById('cotImportPdfType');
+    if (pdfSelector) pdfSelector.value = type === 'EX' ? 'EX' : 'TJ';
+    return result;
+  };
+
+  async function ensureCotationXlsxLibrary() {
+    if (window.XLSX) return;
+    await new Promise((resolve, reject) => {
+      const existing = document.querySelector('script[data-cotation-xlsx]');
+      if (existing) { existing.addEventListener('load', resolve, {once:true}); existing.addEventListener('error', reject, {once:true}); return; }
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
+      script.dataset.cotationXlsx = '1';
+      script.onload = resolve; script.onerror = () => reject(new Error('Bibliothèque Excel indisponible.'));
+      document.head.appendChild(script);
+    });
+  }
+
+  function cotImportTypeChange(type) {
+    if (type !== 'EX' && type !== 'TJ') return;
+    if (String(cotationState.type) !== type) onCotTypeToggle(type);
+  }
+
+  async function cotImportPdfTypeChange(type) {
+    if (type !== 'EX' && type !== 'TJ') return;
+    if (String(cotationState.type) !== type) await onCotTypeToggle(type);
+  }
+
+  function cotationExcelMeta() {
+    const subject = cotationState.subject;
+    if (!subject || subject === 'all' || !COTATION_SUBJECTS[subject]) throw new Error('Choisissez une seule matière avant de créer le modèle.');
+    const config = COTATION_SUBJECTS[subject];
+    return {
+      format: 'EDEN_COTATION_V1',
+      branch: getCurrentTeacherBranchNormalized(),
+      className: cotationState.className,
+      subject: subject,
+      subjectLabel: config.label,
+      trimester: String(cotationState.trimestre),
+      type: cotationState.type,
+      assessmentId: cotationState.type === 'EX' ? 'exam' : (cotationState.assessmentId || 'test_1'),
+      assessmentLabel: getCotationCurrentAssessment().label,
+      academicYear: academicYear || '2026-2027',
+      subBranches: config.subBranches,
+      maxes: config.subBranches.map(sb => getCotationSubBranchMax(subject, sb)),
+      exportedAt: new Date().toISOString()
+    };
+  }
+
+  async function downloadCotationExcelTemplate() {
+    try {
+      await ensureCotationXlsxLibrary();
+      const meta = cotationExcelMeta();
+      const students = (allStudents || []).filter(st =>
+        (!currentTeacher || isStudentMatch(st, currentTeacher)) &&
+        areClassesCompatible(st.classes || st.classe || st.class || '', [meta.className])
+      );
+      if (!students.length) throw new Error('Aucun élève autorisé trouvé pour cette classe.');
+      const data = [
+        ['ID ÉLÈVE', 'NOM COMPLET', 'CLASSE', ...meta.subBranches, 'TOTAL (calculé)'],
+        ...students.map(st => {
+          const row = [String(st._id || st.id), buildStudentDisplayName(st), st.classes || st.classe || st.class || meta.className];
+          meta.subBranches.forEach(() => row.push(''));
+          row.push('');
+          return row;
+        })
+      ];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([
+        ['Champ','Valeur'],
+        ...Object.entries(meta).map(([k,v]) => [k, JSON.stringify(v)])
+      ]), 'INFO');
+      const ws = XLSX.utils.aoa_to_sheet(data);
+      ws['!cols'] = [{wch:24},{wch:32},{wch:14},...meta.subBranches.map(()=>({wch:18})),{wch:18}];
+      ws['!freeze'] = {xSplit:3,ySplit:1};
+      XLSX.utils.book_append_sheet(wb, ws, 'COTATION');
+      const filename = 'Cotation_' + normalizeSubjectKey(meta.subject) + '_' + meta.type + '_T' + meta.trimester + '_' + normalizeSubjectKey(meta.className) + '.xlsx';
+      XLSX.writeFile(wb, filename);
+      toast('Modèle Excel téléchargé. Remplissez uniquement les colonnes des points.', 'ok');
+    } catch (e) { toast(e.message || 'Impossible de créer le modèle Excel.', 'err'); }
+  }
+
+  function cotQueueImportFiles(fileList) {
+    Array.from(fileList || []).forEach(file => {
+      if (!/\.xlsx?$/i.test(file.name)) return;
+      if (!cotImportFiles.some(x => x.name === file.name && x.size === file.size && x.lastModified === file.lastModified)) cotImportFiles.push(file);
+    });
+    renderCotImportFileList();
+  }
+
+  function renderCotImportFileList() {
+    const box = document.getElementById('cotImportFileList');
+    const run = document.getElementById('cotRunImport');
+    const del = document.getElementById('cotDeleteSelectedFiles');
+    if (!box) return;
+    box.innerHTML = cotImportFiles.length ? cotImportFiles.map((f,i) =>
+      '<label class="cot-import-file-row">' +
+      '<input type="checkbox" class="cot-import-file-check" data-index="' + i + '">' +
+      '<i class="fas fa-file-excel" style="color:#15803d;font-size:1rem;"></i>' +
+      '<span class="cot-import-file-name">' + f.name.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])) + '</span>' +
+      '<small class="cot-import-file-size">' + (f.size/1024).toFixed(1) + ' Ko</small></label>'
+    ).join('') : '<div class="cot-import-empty"><i class="far fa-folder-open" style="margin-right:6px;"></i>Aucun fichier sélectionné pour le moment.</div>';
+    if (run) run.disabled = !cotImportFiles.length;
+    if (del) del.style.display = cotImportFiles.length ? '' : 'none';
+  }
+
+  function cotDeleteSelectedImportFiles() {
+    const indexes = Array.from(document.querySelectorAll('.cot-import-file-check:checked')).map(el => Number(el.dataset.index));
+    if (!indexes.length) { toast('Cochez au moins un fichier à supprimer.', 'warn'); return; }
+    cotImportFiles = cotImportFiles.filter((f,i) => !indexes.includes(i));
+    renderCotImportFileList();
+    const input = document.getElementById('cotImportFileInput');
+    if (input) input.value = '';
+  }
+
+  function cotNormalizeImportText(value) {
+    return String(value || '').normalize('NFD').toLowerCase().replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]/g,'');
+  }
+
+  async function readCotationExcelFile(file) {
+    const bytes = await file.arrayBuffer();
+    const wb = XLSX.read(bytes, {type:'array'});
+    const info = wb.Sheets.INFO, sheet = wb.Sheets.COTATION;
+    if (!info || !sheet) throw new Error(file.name + ' : onglets INFO ou COTATION manquants.');
+    const infoRows = XLSX.utils.sheet_to_json(info, {header:1, defval:''});
+    const meta = {};
+    infoRows.slice(1).forEach(row => { if (row[0]) { try { meta[row[0]] = JSON.parse(row[1]); } catch (_) { meta[row[0]] = row[1]; } } });
+    if (meta.format !== 'EDEN_COTATION_V1') throw new Error(file.name + ' : ce fichier ne provient pas du modèle Eden.');
+    const rows = XLSX.utils.sheet_to_json(sheet, {header:1, defval:''});
+    if (rows.length < 2) throw new Error(file.name + ' : aucune ligne d’élève.');
+    const headers = rows[0].map(v => String(v || '').trim());
+    const subject = meta.subject;
+    const config = COTATION_SUBJECTS[subject];
+    if (!config || !Array.isArray(meta.subBranches)) throw new Error(file.name + ' : matière non reconnue.');
+    const indexes = meta.subBranches.map(sb => headers.findIndex(h => cotNormalizeImportText(h) === cotNormalizeImportText(sb)));
+    if (indexes.some(i => i < 3)) throw new Error(file.name + ' : colonnes des sous-branches introuvables.');
+    const idIndex = headers.findIndex(h => cotNormalizeImportText(h) === 'ideleve');
+    const nameIndex = headers.findIndex(h => cotNormalizeImportText(h) === 'nomcomplet');
+    const records = [];
+    rows.slice(1).forEach((row, rowIndex) => {
+      const id = String(row[idIndex] || '').trim();
+      const name = String(row[nameIndex] || '').trim();
+      if (!id && !name) return;
+      let student = id ? (allStudents || []).find(st => String(st._id || st.id) === id) : null;
+      if (!student && name) {
+        const matches = (allStudents || []).filter(st => cotNormalizeImportText(buildStudentDisplayName(st)) === cotNormalizeImportText(name) && areClassesCompatible(st.classes || st.classe || st.class || '', [meta.className]));
+        if (matches.length > 1) throw new Error(file.name + ' : nom en double à la ligne ' + (rowIndex + 2) + '. Conservez l’ID élève du modèle.');
+        student = matches[0] || null;
+      }
+      if (!student || !areClassesCompatible(student.classes || student.classe || student.class || '', [meta.className]) || (currentTeacher && !isStudentMatch(student,currentTeacher))) {
+        throw new Error(file.name + ' : élève non autorisé ou introuvable à la ligne ' + (rowIndex + 2) + ' (' + (name || id) + ').');
+      }
+      const sid = String(student._id || student.id), scores = {};
+      meta.subBranches.forEach((sb,i) => {
+        const raw = row[indexes[i]];
+        if (raw === '' || raw === null || raw === undefined) return;
+        const score = Number(raw), max = Number((meta.maxes || [])[i] || getCotationSubBranchMax(subject,sb));
+        if (!Number.isFinite(score) || score < 0 || score > max) throw new Error(file.name + ' : note invalide pour ' + buildStudentDisplayName(student) + ' / ' + sb + ' (maximum ' + max + ').');
+        scores[normalizeSubjectKey(sb)] = score;
+      });
+      if (Object.keys(scores).length) records.push({studentId:sid, studentName:buildStudentDisplayName(student), scores});
+    });
+    if (String(meta.type) !== 'EX' && String(meta.type) !== 'TJ') throw new Error(file.name + ' : type d’évaluation invalide.');
+    if (!meta.className || !meta.trimester || !meta.branch) throw new Error(file.name + ' : informations de classe/trimestre/branche incomplètes.');
+    return {fileName:file.name,meta,records};
+  }
+
+  async function importCotationExcelFiles() {
+    const feedback = document.getElementById('cotImportFeedback');
+    const button = document.getElementById('cotRunImport');
+    if (!cotImportFiles.length) return;
+    try {
+      if (button) { button.disabled = true; button.textContent = 'Lecture des fichiers…'; }
+      await ensureCotationXlsxLibrary();
+      const parsed = [];
+      for (const file of cotImportFiles) parsed.push(await readCotationExcelFile(file));
+      const selectedType = document.getElementById('cotImportType')?.value || (cotationState.type === 'EX' ? 'EX' : 'TJ');
+      const typeMismatch = parsed.find(item => item.meta.type !== selectedType);
+      if (typeMismatch) throw new Error(typeMismatch.fileName + ' : cette fiche est un ' + (typeMismatch.meta.type === 'EX' ? 'EXAMEN' : 'TEST') + ', alors que vous avez sélectionné ' + (selectedType === 'EX' ? 'EXAMEN' : 'TEST') + '.');
+      const invalidContext = parsed.find(item =>
+        String(item.meta.branch).toLowerCase() !== String(getCurrentTeacherBranchNormalized()).toLowerCase() ||
+        String(item.meta.academicYear) !== String(academicYear || '2026-2027')
+      );
+      if (invalidContext) throw new Error(invalidContext.fileName + ' : branche ou année scolaire différente de votre session.');
+      const totalRows = parsed.reduce((n,item)=>n+item.records.length,0);
+      if (!totalRows) throw new Error('Aucune note renseignée dans les fichiers sélectionnés.');
+      const summary = parsed.map(item => item.fileName + ' : ' + item.records.length + ' élève(s), ' + item.meta.subjectLabel + ', ' + (item.meta.type === 'EX' ? 'Examen' : 'Test')).join('\n');
+      if (!confirm('Vérifiez les fiches avant importation :\n\n' + summary + '\n\nLes notes déjà présentes seront remplacées uniquement pour les cellules renseignées. Continuer ?')) return;
+      let saved = 0;
+      for (const item of parsed) {
+        const m = item.meta;
+        const path = getCotationV2AssessmentPath(m.className,m.subject,String(m.trimester),m.type,m.assessmentId);
+        const updates = {};
+        item.records.forEach(record => Object.entries(record.scores).forEach(([sub,score]) => {
+          updates['entries/' + record.studentId + '/' + sub] = {score:Number(score),savedAt:Date.now(),savedBy:getCurrentTeacherUid(),importedFrom:item.fileName};
+          saved++;
+        }));
+        updates.label = m.assessmentLabel;
+        updates.class = m.className; updates.subject = m.subject; updates.trimester = String(m.trimester);
+        updates.type = m.type; updates.teacherId = getCurrentTeacherUid();
+        updates.teacherName = currentTeacher?.name || '';
+        updates.branch = getCurrentTeacherBranchNormalized();
+        updates.maxScore = m.type === 'EX' ? getCotationSubjectSchoolMax(m.subject) : 100;
+        updates.subjectMaxScore = getCotationSubjectSchoolMax(m.subject);
+        updates.exerciseConfig = Object.fromEntries(m.subBranches.map((sb,i)=>[normalizeSubjectKey(sb),Number(m.maxes[i])]));
+        updates.updatedAt = Date.now();
+        await db.ref(path).update(updates);
+      }
+      cotImportFiles = [];
+      renderCotImportFileList();
+      const input = document.getElementById('cotImportFileInput'); if (input) input.value = '';
+      await loadCotationAssessments();
+      await loadAndRenderCotationTable();
+      if (feedback) { feedback.style.color='#15803d'; feedback.textContent='Importation réussie : ' + saved + ' note(s) enregistrée(s) dans Firebase.'; }
+      toast(saved + ' note(s) importée(s) avec succès.', 'ok');
+    } catch (e) {
+      if (feedback) { feedback.style.color='#b91c1c'; feedback.textContent=e.message || 'Erreur pendant l’importation.'; }
+      toast(e.message || 'Importation impossible.', 'err');
+    } finally {
+      if (button) { button.disabled = !cotImportFiles.length; button.innerHTML = '<i class="fas fa-upload"></i> Importer les fiches sélectionnées'; }
+    }
+  }
+  /* ===== Import PDF OCR des fiches de cotation ===== */
+  async function ensureCotationPdfOcrLibraries() {
+    const loadScript = (id, src) => new Promise((resolve, reject) => {
+      if (document.getElementById(id)) {
+        const existing = document.getElementById(id);
+        if (existing.dataset.loaded === '1') return resolve();
+        existing.addEventListener('load', resolve, {once:true});
+        existing.addEventListener('error', () => reject(new Error('Impossible de charger ' + id)), {once:true});
+        return;
+      }
+      const script = document.createElement('script');
+      script.id = id; script.src = src; script.onload = () => { script.dataset.loaded = '1'; resolve(); };
+      script.onerror = () => reject(new Error('Bibliothèque PDF/OCR indisponible. Vérifiez votre connexion Internet.'));
+      document.head.appendChild(script);
+    });
+    if (!window.pdfjsLib) await loadScript('eden-pdfjs-lib','https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js');
+    if (!window.Tesseract) await loadScript('eden-tesseract-lib','https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js');
+    if (!window.pdfjsLib || !window.Tesseract) throw new Error('Les outils de lecture PDF ne sont pas disponibles.');
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  }
+
+  function cotPdfNormalizeName(value) {
+    return String(value || '').normalize('NFD').toLowerCase().replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]/g,'');
+  }
+
+  function cotPdfEditDistance(a,b) {
+    const row = Array.from({length:b.length+1},(_,i)=>i);
+    for (let i=1;i<=a.length;i++) {
+      let prev=row[0]; row[0]=i;
+      for (let j=1;j<=b.length;j++) {
+        const old=row[j];
+        row[j]=Math.min(row[j]+1,row[j-1]+1,prev+(a[i-1]===b[j-1]?0:1));
+        prev=old;
+      }
+    }
+    return row[b.length];
+  }
+
+  function cotPdfResolveStudent(ocrName,className) {
+    const target = cotPdfNormalizeName(ocrName);
+    const candidates = (allStudents || []).filter(st =>
+      areClassesCompatible(st.classes || st.classe || st.class || '', [className]) &&
+      (!currentTeacher || isStudentMatch(st,currentTeacher))
+    );
+    const exact = candidates.filter(st => cotPdfNormalizeName(buildStudentDisplayName(st)) === target);
+    if (exact.length === 1) return exact[0];
+    if (exact.length > 1) throw new Error('Nom en double dans la classe : ' + ocrName + '. Importation arrêtée pour éviter d’attribuer les notes au mauvais élève.');
+    const ranked = candidates.map(st => {
+      const name = cotPdfNormalizeName(buildStudentDisplayName(st));
+      return {st,score:1-(cotPdfEditDistance(target,name)/Math.max(1,target.length,name.length))};
+    }).sort((a,b)=>b.score-a.score);
+    if (ranked.length && ranked[0].score >= .90 && (!ranked[1] || ranked[0].score-ranked[1].score >= .08)) return ranked[0].st;
+    throw new Error('Élève non reconnu avec certitude dans le PDF : « ' + ocrName + ' ». Vérifiez son nom dans la liste de la classe. Aucun enregistrement n’a été effectué.');
+  }
+
+  async function cotPdfReadRows(file, feedback) {
+    const bytes = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({data:bytes}).promise;
+    const worker = await Tesseract.createWorker('eng');
+    const rows = [];
+    try {
+      for (let pageNo=1; pageNo<=pdf.numPages; pageNo++) {
+        if (feedback) feedback.textContent = 'Lecture OCR de la page ' + pageNo + '/' + pdf.numPages + '…';
+        const page = await pdf.getPage(pageNo);
+        const viewport = page.getViewport({scale:2.5});
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
+        await page.render({canvasContext:canvas.getContext('2d'),viewport}).promise;
+        const result = await worker.recognize(canvas);
+        const words = (result.data.words || []).filter(w => Number(w.confidence || 0) >= 25 && w.text);
+        const sorted = words.map(w => ({text:String(w.text).trim(),x:(w.bbox.x0+w.bbox.x1)/2,y:(w.bbox.y0+w.bbox.y1)/2}))
+          .sort((a,b)=>a.y-b.y || a.x-b.x);
+        const lines = [];
+        const tolerance = Math.max(10,canvas.height*.012);
+        sorted.forEach(word => {
+          let line = lines.find(item => Math.abs(item.y-word.y) <= tolerance);
+          if (!line) { line={y:word.y,words:[]}; lines.push(line); }
+          line.words.push(word); line.y=line.words.reduce((sum,w)=>sum+w.y,0)/line.words.length;
+        });
+        lines.forEach(line => {
+          const name = line.words.filter(w => w.x/canvas.width >= .055 && w.x/canvas.width <= .215)
+            .sort((a,b)=>a.x-b.x).map(w=>w.text).join(' ').replace(/[^A-Za-zÀ-ÿ' -]/g,' ').trim();
+          const numeric = line.words.filter(w => {
+            const x=w.x/canvas.width;
+            return x>=.255 && x<=.985 && /^\d{1,3}(?:[.,]\d+)?$/.test(w.text.replace(/[Oo]/g,'0'));
+          }).sort((a,b)=>a.x-b.x).map(w=>Number(w.text.replace(/[Oo]/g,'0').replace(',','.')));
+          if (name.length>=4 && numeric.length>=20) rows.push({page:pageNo,name,scores:numeric.slice(0,20)});
+        });
+      }
+    } finally { await worker.terminate(); }
+    if (!rows.length) throw new Error('Aucune ligne d’élève reconnue. Utilisez le PDF de cotation Eden généré en format paysage, avec les noms et les notes bien visibles.');
+    return rows;
+  }
+
+  async function importCotationPdfFile() {
+    const input=document.getElementById('cotImportPdfInput');
+    const feedback=document.getElementById('cotPdfImportFeedback');
+    const button=document.getElementById('cotRunPdfImport');
+    const file=input?.files?.[0];
+    if (!file) { toast('Sélectionnez d’abord un fichier PDF.','warn'); return; }
+    if (!/\.pdf$/i.test(file.name)) { toast('Le fichier sélectionné doit être un PDF.','err'); return; }
+    const setFeedback=(message,color='#475569')=>{if(feedback){feedback.style.color=color;feedback.textContent=message;}};
+    try {
+      if (button) {button.disabled=true;button.innerHTML='<i class="fas fa-spinner fa-spin"></i> Lecture du PDF…';}
+      await ensureCotationPdfOcrLibraries();
+      const className=String(cotationState.className || document.getElementById('cotClassDisplay')?.value || '').trim();
+      const trimester=String(cotationState.trimestre || document.getElementById('cotTrimestre')?.value || '1');
+      const type=document.getElementById('cotImportPdfType')?.value || 'EX';
+      if (!className) throw new Error('Aucune classe sélectionnée dans Eden Smart.');
+      if (type !== 'EX' && type !== 'TJ') throw new Error('Type de cotation invalide.');
+      if (String(cotationState.type) !== type) await onCotTypeToggle(type);
+      const detectedRows=await cotPdfReadRows(file,feedback);
+      const records=detectedRows.map(row=>{
+        const student=cotPdfResolveStudent(row.name,className);
+        return {studentId:String(student._id || student.id),studentName:buildStudentDisplayName(student),scores:row.scores,page:row.page};
+      });
+      const subjectList=Object.entries(COTATION_SUBJECTS).map(([key,cfg])=>({key,label:cfg.label,subBranches:cfg.subBranches}));
+      const menu=subjectList.map((s,i)=>(i+1)+'. '+s.label+' ('+s.subBranches.length+' colonnes)').join('\n');
+      const choice=prompt('PDF lu : '+records.length+' élève(s) reconnu(s), classe '+className+'.\n\nChoisissez les matières à importer en saisissant leurs numéros séparés par des virgules, ou ALL pour toutes :\n\n'+menu,'ALL');
+      if (choice===null) {setFeedback('Importation annulée.');return;}
+      let selected;
+      if (choice.trim().toUpperCase()==='ALL') selected=subjectList;
+      else {
+        const indexes=choice.split(/[,; ]+/).filter(Boolean).map(Number);
+        if (!indexes.length || indexes.some(n=>!Number.isInteger(n)||n<1||n>subjectList.length)) throw new Error('Sélection invalide. Saisissez les numéros des matières, par exemple 1,3,5, ou ALL.');
+        selected=[...new Set(indexes)].map(n=>subjectList[n-1]);
+      }
+      const getPdfSubjectMax = subject => type === 'EX' ? getCotationSubjectSchoolMax(subject) : 100;
+      // Les colonnes du PDF Eden sont dans le même ordre que COTATION_SUBJECTS.
+      const allColumns=[];
+      subjectList.forEach(subject=>subject.subBranches.forEach(sub=>{
+        const total=getPdfSubjectMax(subject.key);
+        const override=cotationState.exerciseConfig?.[subject.key]?.[normalizeSubjectKey(sub)];
+        allColumns.push({subject:subject.key,sub,max:Number(override ?? total/subject.subBranches.length)});
+      }));
+      const selectedKeys=new Set(selected.map(s=>s.key));
+      const updatesBySubject=new Map();
+      let importedCells=0;
+      records.forEach(record=>{
+        allColumns.forEach((column,index)=>{
+          if (!selectedKeys.has(column.subject)) return;
+          const score=Number(record.scores[index]);
+          if (!Number.isFinite(score)||score<0||score>column.max) throw new Error('Note hors barème : '+record.studentName+' / '+column.sub+' = '+score+' (maximum '+column.max+').');
+          if (!updatesBySubject.has(column.subject)) updatesBySubject.set(column.subject,{});
+          updatesBySubject.get(column.subject)['entries/'+record.studentId+'/'+normalizeSubjectKey(column.sub)]={score,savedAt:Date.now(),savedBy:getCurrentTeacherUid(),importedFrom:file.name};
+          importedCells++;
+        });
+      });
+      const preview=records.slice(0,6).map(r=>r.studentName+' : '+r.scores.length+' notes détectées').join('\n');
+      const summary='Fichier : '+file.name+'\nClasse : '+className+'\nTrimestre : '+trimester+'\nType : '+(type==='EX'?'Examen':'Test')+'\nÉlèves reconnus : '+records.length+'\nMatières : '+selected.map(s=>s.label).join(', ')+'\nNotes à enregistrer : '+importedCells+'\n\n'+preview+'\n\nLes cellules importées remplaceront les notes déjà présentes. Confirmer l’enregistrement dans Firebase ?';
+      if (!confirm(summary)) {setFeedback('Importation annulée avant enregistrement.');return;}
+      let saved=0;
+      for (const subject of selected) {
+        const entries=updatesBySubject.get(subject.key);
+        if (!entries) continue;
+        const assessmentId=type==='EX'?'exam':(cotationState.assessmentId || 'test_1');
+        const path=getCotationV2AssessmentPath(className,subject.key,trimester,type,assessmentId);
+        const subjectMax=getPdfSubjectMax(subject.key);
+        const payload={...entries,label:type==='EX'?'Examen du trimestre':getCotationCurrentAssessment().label,class:className,subject:subject.key,trimester,type,teacherId:getCurrentTeacherUid(),teacherName:currentTeacher?.name || '',branch:getCurrentTeacherBranchNormalized(),maxScore:subjectMax,subjectMaxScore:getCotationSubjectSchoolMax(subject.key),exerciseConfig:Object.fromEntries(subject.subBranches.map(sub=>[normalizeSubjectKey(sub),Number(cotationState.exerciseConfig?.[subject.key]?.[normalizeSubjectKey(sub)] ?? (subjectMax/subject.subBranches.length))])),updatedAt:Date.now()};
+        await db.ref(path).update(payload);
+        saved+=Object.keys(entries).length;
+      }
+      await loadCotationAssessments();
+      await loadAndRenderCotationTable();
+      setFeedback('Importation PDF réussie : '+records.length+' élève(s), '+selected.length+' matière(s), '+saved+' note(s) enregistrée(s) dans Firebase.','#15803d');
+      toast(saved+' note(s) importée(s) depuis le PDF.','ok');
+      input.value='';
+    } catch(e) {
+      setFeedback(e.message || 'Erreur pendant la lecture du PDF.','#b91c1c');
+      toast(e.message || 'Importation PDF impossible.','err');
+    } finally {
+      if(button){button.disabled=false;button.innerHTML='<i class="fas fa-file-import"></i> Lire et importer le PDF';}
+    }
+  }
+  /* ===== Fin import PDF OCR ===== */
+
+  /* ===== Fin import / export cotation ===== */
+
   </script>
   </body>
   </html>
