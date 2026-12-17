@@ -2721,34 +2721,18 @@ function primaryTeacherNameVisible(b = {}) {
 }
 
 function buildUpperLevelBulletinHtml(b) {
-  const d=b.data||{},rows=Array.isArray(d.rows)?d.rows:[],fmt=v=>formatBulletinDecimal(Number(v)||0);
-  const savedTrim=Number(b.trimestre||b.trimester||currentTrim||0);
-  const termIndexes=isAnnualMode||savedTrim<1||savedTrim>3?[0,1,2]:[savedTrim-1];
-  const totals={test:0,exam:0,total:0,maxTest:0,maxExam:0,maxTotal:0};
-  const body=rows.map(r=>{
-    const terms=termIndexes.map(index=>r[`t${index+1}`]||{});
-    const test=terms.reduce((sum,t)=>sum+(Number(t.test)||0),0);
-    const exam=terms.reduce((sum,t)=>sum+(Number(t.ex)||0),0);
-    const total=test+exam,maxTest=(Number(r.maxTest)||0)*termIndexes.length,maxExam=(Number(r.maxEx)||0)*termIndexes.length,maxTotal=maxTest+maxExam;
-    totals.test+=test;totals.exam+=exam;totals.total+=total;totals.maxTest+=maxTest;totals.maxExam+=maxExam;totals.maxTotal+=maxTotal;
-    return '<tr><td class="subject">'+escapeHtml(r.subject||'')+'</td><td>'+fmt(test)+'</td><td>'+fmt(exam)+'</td><td>'+fmt(total)+'</td></tr>';
-  }).join('');
-  const totalRow='<tr class="total"><td>TOTAL</td><td>'+fmt(totals.maxTest)+'</td><td>'+fmt(totals.maxExam)+'</td><td>'+fmt(totals.maxTotal)+'</td></tr>';
-  const testPct=totals.maxTest?fmt(totals.test/totals.maxTest*100)+'%':'—';
-  const examPct=totals.maxExam?fmt(totals.exam/totals.maxExam*100)+'%':'—';
-  const totalPct=totals.maxTotal?fmt(totals.total/totals.maxTotal*100)+'%':'—';
-  const period=termIndexes.length===1?'TERM '+(termIndexes[0]+1):'ANNUAL REPORT';
-  const teacherVisible = primaryTeacherNameVisible(b);
-  return '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Upper Level Report Card</title><style>@page{size:A4 portrait;margin:14mm}body{font-family:Arial,sans-serif;padding:12px;color:#111}.head{text-align:center;font-weight:bold;margin-bottom:12px}.meta{display:flex;gap:16px;flex-wrap:wrap;margin:12px 0;font-size:12px;font-weight:bold}table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px}th,td{border:1px solid #384b2e;text-align:center;padding:8px 4px;background:#8dbb5f}th{font-weight:900;background:#73a94b}.subject{background:#e31911;color:#111;text-align:left;font-weight:bold;width:40%}.total td{font-weight:900}.total td:first-child{background:#e31911}.percent td,.position td{font-weight:bold;background:#a6cc7d}.percent td:first-child,.position td:first-child{background:#e31911;color:#111}</style></head><body><div class="head"><h2>EDEN FAMILY SCHOOL</h2><h3>UPPER LEVEL REPORT CARD — '+period+'</h3></div><div class="meta"><span>STUDENT: '+escapeHtml(b.studentName||'—')+'</span><span>CLASS: '+escapeHtml(b.class||'—')+'</span><span>BRANCH: '+escapeHtml(b.branch||'—')+'</span>'+ (teacherVisible ? '<span>TEACHER: '+escapeHtml(b.teacher||'—')+'</span>' : '') +'<span>YEAR: '+escapeHtml(primaryYear())+'</span></div><table><thead><tr><th class="subject">SUBJECT</th><th>TEST</th><th>EXAM</th><th>TOT</th></tr></thead><tbody>'+body+totalRow+'<tr class="percent"><td class="subject">PERCENTAGE</td><td>'+testPct+'</td><td>'+examPct+'</td><td>'+totalPct+'</td></tr><tr class="position"><td class="subject">POSITION</td><td colspan="3">'+escapeHtml(b.place||'—')+'</td></tr></tbody></table></body></html>';
+  return buildPrimaryBulletinHtml(b);
 }
 
-function buildBulletinHtml(b) {
-  if(isUpperLevelTeacher()) return buildUpperLevelBulletinHtml(b);
+function buildPrimaryBulletinHtml(b) {
   const d = b.data;
   const maxGrand = d.maxGrand || (currentTrim ? TRIM_MAX_GRAND : ANNUAL_MAX_GRAND);
-  const trim1PctRaw = b.trim1Pct || (d.tri[0] ? d.tri[0] / 1000 * 100 : '');
-  const trim2PctRaw = b.trim2Pct || (d.tri[1] ? d.tri[1] / 1000 * 100 : '');
-  const trim3PctRaw = b.trim3Pct || (d.tri[2] ? d.tri[2] / 1000 * 100 : '');
+  const trim1PctRaw = b.trim1Pct || (d.tri[0] ? d.tri[0] / TRIM_MAX_GRAND * 100 : '');
+  const trim2PctRaw = b.trim2Pct || (d.tri[1] ? d.tri[1] / TRIM_MAX_GRAND * 100 : '');
+  const trim3PctRaw = b.trim3Pct || (d.tri[2] ? d.tri[2] / TRIM_MAX_GRAND * 100 : '');
+  const grandTestMax = SUBJECTS.reduce((sum, subject) => sum + (Number(subject.testMax) || 0), 0);
+  const grandExamMax = SUBJECTS.reduce((sum, subject) => sum + (Number(subject.exMax) || 0), 0);
+  const grandTrimMax = grandTestMax + grandExamMax;
   const trim1Pct = trim1PctRaw !== '' ? formatBulletinDecimal(trim1PctRaw) : '';
   const trim2Pct = trim2PctRaw !== '' ? formatBulletinDecimal(trim2PctRaw) : '';
   const trim3Pct = trim3PctRaw !== '' ? formatBulletinDecimal(trim3PctRaw) : '';
@@ -3269,9 +3253,9 @@ html,body{width:210mm!important;min-height:297mm!important;margin:0!important;pa
 .bul-info-box.wide{flex:2 1 0!important;}
 .bul-info-row:not(:first-child) .bul-info-box{flex:1 1 0!important;}
 .bul-info-row{display:flex!important;align-items:stretch!important;gap:1.2mm!important;flex:0 0 9mm!important;min-height:9mm!important;margin:0!important;}
-.bul-info-box{display:flex!important;flex-direction:row!important;align-items:center!important;justify-content:flex-start!important;text-align:left!important;gap:1mm!important;min-height:9mm!important;padding:.7mm 1.2mm!important;border:1px solid #174b8b!important;border-radius:1.4mm!important;background:rgba(255,255,255,.96)!important;}
-.bul-info-lbl{display:inline-flex!important;align-items:center!important;white-space:nowrap!important;font-size:7pt!important;line-height:1.05!important;margin:0!important;color:#174b8b!important;font-weight:900!important;}
-.bul-info-val{display:inline!important;font-size:9pt!important;line-height:1.08!important;color:#102f58!important;font-weight:900!important;}
+.bul-info-box{display:flex!important;flex-direction:row!important;align-items:center!important;justify-content:flex-start!important;text-align:left!important;gap:1mm!important;min-height:9mm!important;padding:.7mm 1.2mm!important;border:1px solid #174b8b!important;border-radius:1.4mm!important;background:linear-gradient(180deg,#1d5798,#123f77)!important;color:#fff!important;}
+.bul-info-lbl{display:inline-flex!important;align-items:center!important;white-space:nowrap!important;font-size:7pt!important;line-height:1.05!important;margin:0!important;color:#fff!important;font-weight:900!important;}
+.bul-info-val{display:inline!important;font-size:9pt!important;line-height:1.08!important;color:#fff!important;font-weight:900!important;}
 .bul-info-lbl i.fa-solid{font-size:7pt!important;color:#d4a500!important;margin-right:.6mm!important;}
 .bul-section-title{position:relative!important;isolation:isolate!important;width:100%!important;box-sizing:border-box!important;flex:0 0 9mm!important;min-height:9mm!important;display:grid!important;grid-template-columns:10mm auto 10mm!important;align-items:center!important;justify-content:center!important;gap:0!important;margin:0!important;padding:0!important;border:0!important;border-radius:0!important;background:transparent!important;color:#fff!important;font-size:8pt!important;line-height:1!important;}
 .bul-section-title::before{content:''!important;position:absolute!important;left:0!important;right:0!important;top:50%!important;height:.65mm!important;transform:translateY(-50%)!important;background:linear-gradient(90deg,transparent,#e6b817 8%,#e6b817 92%,transparent)!important;z-index:-1!important;}
@@ -3502,7 +3486,7 @@ ${bulletinCSS}
         ${tbl1Rows}
         <tr class="grand-row">
           <td>GRAND TOTAL</td>
-          <td>500</td><td>500</td><td>1000</td>
+          <td>${formatBulletinDecimal(grandTestMax)}</td><td>${formatBulletinDecimal(grandExamMax)}</td><td>${formatBulletinDecimal(grandTrimMax)}</td>
           <td colspan="2"></td><td>${d.tri[0] ? formatBulletinDecimal(d.tri[0]) : ''}</td>
           <td colspan="2"></td><td>${d.tri[1] ? formatBulletinDecimal(d.tri[1]) : ''}</td>
           <td colspan="2"></td><td>${d.tri[2] ? formatBulletinDecimal(d.tri[2]) : ''}</td>
@@ -3623,6 +3607,10 @@ ${bulletinCSS}
 
   </div>
 </div></body></html>`;
+}
+
+function buildBulletinHtml(b) {
+  return isUpperLevelTeacher() ? buildUpperLevelBulletinHtml(b) : buildPrimaryBulletinHtml(b);
 }
 
 // ===== PALMARES =====
