@@ -1759,6 +1759,51 @@ function primaryStudentMatchesTeacher(student,teacher,uid,teacherClasses){
       || (teacherAssignment===null&&teacherClasses.length>0&&primaryClassesCompatible(studentClass,teacherClasses)));
 }
 
+function normalizePrimaryTerm(value){
+  const term=String(value||'1').trim().toUpperCase();
+  if(term==='BN'||term.includes('ANNU'))return'annuel';
+  const match=term.match(/(?:^|[^0-9])([1-3])(?:$|[^0-9])/);
+  if(match)return match[1];
+  console.warn('Trimestre actif invalide dans la configuration:',value);
+  return'1';
+}
+
+async function loadPrimaryTermConfiguration(){
+  try{
+    const settingsSnap=await db.ref('settings/termConfig').once('value');
+    if(settingsSnap.exists()){
+      const config=settingsSnap.val()||{};
+      return normalizePrimaryTerm(config.trimestre||config.trimester||config.currentTerm||'1');
+    }
+    const legacySnap=await db.ref('config/terms').once('value');
+    if(legacySnap.exists()){
+      const config=legacySnap.val()||{};
+      return normalizePrimaryTerm(config.currentTerm||'1');
+    }
+  }catch(error){
+    console.warn('Configuration du trimestre actif indisponible:',error);
+  }
+  return'1';
+}
+
+function getPrimaryBulletinTrimesterTotal(bulletin,trimester){
+  const storedTotal=bulletin?.[`trim${trimester}Total`];
+  if(storedTotal!==undefined&&storedTotal!==null&&storedTotal!==''){
+    const total=Number(storedTotal);
+    if(Number.isFinite(total))return total;
+  }
+  const key=`t${trimester}`;
+  return(Array.isArray(bulletin?.scores)?bulletin.scores:[]).reduce((sum,row)=>{
+    const term=row?.[key]||{};
+    const total=term.total;
+    if(total!==undefined&&total!==null&&total!==''){
+      const numeric=Number(total);
+      if(Number.isFinite(numeric))return sum+numeric;
+    }
+    return sum+(Number(term.test)||0)+(Number(term.ex)||0);
+  },0);
+}
+
 // ===== STUDENTS =====
 async function loadStudents(){
   const uid = auth.currentUser?.uid;
@@ -1771,6 +1816,7 @@ async function loadStudents(){
     // Charger le profil enseignant puis appliquer les mêmes règles d'accès que teacher_clean.html.
     const teacher = await loadUserProfile(uid, auth.currentUser?.email) || {};
     currentTeacher = { ...teacher, uid };
+    const activeTerm = await loadPrimaryTermConfiguration();
 
     // My Class dans teacher_clean.html charge les élèves puis filtre par branche et classes assignées.
     const teacherSnapshot = await db.ref('students').once('value');
@@ -1836,9 +1882,11 @@ async function loadStudents(){
       const studentId = student._id || student.id || '';
       const studentClass = (student.classe || student.class || student.classes || '').toString().toLowerCase().trim();
       const rawBulletin = classBulletinCache[studentId] || {};
-      const total = Number(rawBulletin.annualTotal || rawBulletin.total || 0);
-      const max = Number(rawBulletin.maxGrand || rawBulletin.max || 1000);
-      const percentage = max > 0 ? formatDecimal((total / max) * 100) : '0.0';
+      const total = activeTerm === 'annuel'
+        ? (Number(rawBulletin.annualTotal) || [1, 2, 3].reduce((sum, term) => sum + getPrimaryBulletinTrimesterTotal(rawBulletin, term), 0))
+        : getPrimaryBulletinTrimesterTotal(rawBulletin, activeTerm);
+      const max = activeTerm === 'annuel' ? ANNUAL_MAX_GRAND : TRIM_MAX_GRAND;
+      const percentage = max > 0 ? roundBulletinDecimal((total / max) * 100) : 0;
       const placeRaw = rawBulletin.place || '';
       const place = parsePlaceValue(placeRaw);
       const placeLabel = placeRaw || '';
@@ -1895,7 +1943,7 @@ function renderStudentsTable(){
     const rank = s.place || s.rank || '-';
     const rankIcon = rank === 1 ? '🥇' : rank === 2 ? '🥈' : rank === 3 ? '🥉' : rank;
     const rowStyle = rank === 1 ? 'background:rgba(255,215,0,0.12);' : rank === 2 ? 'background:rgba(192,192,192,0.1);' : rank === 3 ? 'background:rgba(205,127,50,0.08);' : '';
-    const percentage = formatDecimal(s.percentage || 0);
+    const percentage = formatBulletinDecimal(s.percentage || 0);
 
     const tr=document.createElement('tr');
     tr.setAttribute('style', rowStyle);
@@ -1939,7 +1987,7 @@ function filterStudentsTable(){
     const cls=(s.classe||s.class||s.classes||'').toString().trim();
     const rankIcon = s.rank===1 ? '🥇' : s.rank===2 ? '🥈' : s.rank===3 ? '🥉' : s.rank || '-';
     const rowStyle = s.rank===1 ? 'background:rgba(255,215,0,0.12);' : s.rank===2 ? 'background:rgba(192,192,192,0.1);' : s.rank===3 ? 'background:rgba(205,127,50,0.08);' : '';
-    const percentage = formatDecimal(s.percentage || 0);
+    const percentage = formatBulletinDecimal(s.percentage || 0);
     const tr=document.createElement('tr');
     tr.setAttribute('style', rowStyle);
     tr.innerHTML=`
